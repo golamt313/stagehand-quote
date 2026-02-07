@@ -4,16 +4,19 @@ export type ProductType =
   | "brochures"
   | "flyers"
   | "door-hanger"
-  | "calendar";
+  | "calendar"
+  | "custom";
 
 export interface QuoteRequest {
   runId: string;
   requestedAtIso: string;
   productType: ProductType;
-  quantity: number;
-  size: string;
-  paperStock: string;
-  colorSpec: "4/0" | "4/4";
+  productQuery?: string;
+  productUrl?: string;
+  quantity?: number;
+  size?: string;
+  paperStock?: string;
+  colorSpec?: string;
   finish?: string;
   turnaround?: string;
   postalCode?: string;

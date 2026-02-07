@@ -59,7 +59,7 @@ export async function createStagehandSession(): Promise<StagehandSession> {
     throw new Error(`Could not load Stagehand package: ${asErrorMessage(error)}`);
   }
 
-  const requestedModelName = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct";
+  const requestedModelName = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
   const fallbackRequestedModelName =
     process.env.STAGEHAND_JSON_FALLBACK_MODEL ?? requestedModelName;
   const baseURL = process.env.NANO_GPT_BASE_URL ?? "https://nano-gpt.com/api/v1";
@@ -185,14 +185,38 @@ export async function createStagehandSession(): Promise<StagehandSession> {
 function normalizeModelNameForOpenAICompatible(modelName: string): string {
   const trimmed = modelName.trim();
   if (!trimmed) {
-    return "openai/moonshotai/kimi-k2-instruct";
+    return "openai/moonshotai/kimi-k2-instruct-0711";
   }
 
   if (trimmed.startsWith("openai/")) {
     return trimmed;
   }
 
+  if (isAiSdkProviderPrefixed(trimmed)) {
+    return trimmed;
+  }
+
   return `openai/${trimmed}`;
+}
+
+function isAiSdkProviderPrefixed(modelName: string): boolean {
+  const provider = modelName.split("/")[0]?.toLowerCase();
+  if (!provider) {
+    return false;
+  }
+
+  return new Set([
+    "openai",
+    "anthropic",
+    "google",
+    "mistral",
+    "groq",
+    "together",
+    "deepseek",
+    "xai",
+    "fireworks",
+    "azure"
+  ]).has(provider);
 }
 
 function normalizeVerboseLevel(value: string | undefined): 0 | 1 | 2 {

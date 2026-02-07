@@ -40,6 +40,32 @@ interface RequestedConfigMatch {
   nextAction: string | null;
 }
 
+interface ProductIntent {
+  productType: QuoteRequest["productType"];
+  categoryName: string;
+  productName: string;
+  query: string;
+}
+
+interface ProductCandidate {
+  label: string;
+  url: string;
+  source: "menu" | "search" | "category";
+  pageKind: "configurator" | "category" | "listing" | "unknown";
+}
+
+interface AiRoutingChoice {
+  index: number | null;
+  confidence: number;
+  reason: string;
+}
+
+interface AiRoutingVerification {
+  matches: boolean;
+  confidence: number;
+  reason: string;
+}
+
 interface ProgressReporter {
   loading(percent: number, message: string): void;
   pending(percent: number, message: string): void;
@@ -95,7 +121,8 @@ export class AllProColorAdapter implements VendorAdapter {
         const activeSession: StagehandSession = session;
         progress.done(10, "Browser session ready");
 
-        const productIntent = getProductIntent(request.productType);
+        const productIntent = getProductIntent(request);
+        const deterministicPreferred = shouldUseDeterministicAllProFlow(request);
         const navigationNotes: string[] = [];
 
         currentStep = "open_homepage";
@@ -118,12 +145,12 @@ export class AllProColorAdapter implements VendorAdapter {
           progress,
           percent: 30,
           label: `Navigating to ${productIntent.productName} configurator`,
-          heartbeatDetail: "awaiting AI navigation action and browser response",
+          heartbeatDetail: "awaiting AI route selection and browser navigation",
           task: () =>
-            navigateToConfiguratorWithRetries(
+            navigateToConfiguratorWithAiRouting(
               activeSession,
+              request,
               productIntent,
-              credentials,
               retryPolicy.stepTimeoutMs,
               navigationNotes
             )
@@ -138,22 +165,53 @@ export class AllProColorAdapter implements VendorAdapter {
           progress,
           percent: 55,
           label: "Configuring options and waiting for pricing",
-          heartbeatDetail: "awaiting AI option selection and price refresh",
-          task: () =>
-            configureAndExtractQuote(
+          heartbeatDetail: deterministicPreferred
+            ? "applying deterministic configurator selections"
+            : "awaiting AI option selection and price refresh",
+          task: async () => {
+            const reportStep = (step: number, total: number, message: string): void => {
+              const base = 55;
+              const span = 30;
+              const percent = Math.min(85, base + Math.floor((step / total) * span));
+              progress.loading(percent, `${message} (${step}/${total})`);
+            };
+
+            if (deterministicPreferred) {
+              const deterministicExtracted = await configureAndExtractQuoteDeterministically(
+                activeSession,
+                request,
+                retryPolicy.stepTimeoutMs,
+                extractionNotes,
+                reportStep
+              );
+
+              if (deterministicExtracted && hasPricingSignal(deterministicExtracted)) {
+                return deterministicExtracted;
+              }
+
+              const allowAiFallback = ["1", "true", "yes", "on"].includes(
+                (process.env.ALLPROCOLOR_AI_CONFIG_FALLBACK ?? "1").trim().toLowerCase()
+              );
+              if (!allowAiFallback) {
+                extractionNotes.push(
+                  "Deterministic extractor did not produce numeric pricing; AI configurator fallback disabled."
+                );
+                return deterministicExtracted ?? {};
+              }
+
+              extractionNotes.push("Deterministic extractor did not produce numeric pricing; falling back to AI flow.");
+            }
+
+            return configureAndExtractQuote(
               activeSession,
               productIntent,
               request,
               retryPolicy.stepTimeoutMs,
               extractionNotes,
               credentials,
-              (step, total, message) => {
-                const base = 55;
-                const span = 30;
-                const percent = Math.min(85, base + Math.floor((step / total) * span));
-                progress.loading(percent, `${message} (${step}/${total})`);
-              }
-            )
+              reportStep
+            );
+          }
         });
         progress.done(86, "Quote extraction complete");
 
@@ -173,13 +231,31 @@ export class AllProColorAdapter implements VendorAdapter {
           heartbeatDetail: "waiting for DOM snapshot",
           task: () => activeSession.page.content()
         });
-        const productMatch = await runWithRealtimeStatus({
+        const heuristicProductMatch = await runWithRealtimeStatus({
           progress,
           percent: 92,
           label: "Validating target product",
-          heartbeatDetail: "awaiting AI validation",
-          task: () => assessRequestedProductMatch(activeSession, productIntent)
+          heartbeatDetail: "checking deterministic page signals",
+          task: () => assessRequestedProductMatchHeuristic(activeSession, productIntent)
         });
+
+        let productMatch = heuristicProductMatch;
+        if (!heuristicProductMatch.matches) {
+          const aiMatch = await runWithRealtimeStatus({
+            progress,
+            percent: 93,
+            label: "Validating target product with AI",
+            heartbeatDetail: "awaiting AI validation",
+            task: () => assessRequestedProductMatch(activeSession, productIntent)
+          }).catch((error) => {
+            navigationNotes.push(`AI product validation failed: ${asErrorMessage(error)}`);
+            return undefined;
+          });
+
+          if (aiMatch) {
+            productMatch = aiMatch;
+          }
+        }
 
         const antiBotText = `${pageTitle}\n${stringOrEmpty(extracted.pageSignals)}\n${pageHtml.slice(0, 3000)}`;
         const inferred = inferBlockedReason(antiBotText);
@@ -226,12 +302,12 @@ export class AllProColorAdapter implements VendorAdapter {
         const shippingText = normalizeExtractedText(extracted.shippingText);
         const turnaroundText = normalizeExtractedText(extracted.turnaroundText);
         const parsedPrice = parsePrice(priceText);
-        const hasPricingSignal = parsedPrice !== undefined;
+        const hasNumericPricingSignal = parsedPrice !== undefined;
         const isTargetProduct = productMatch.matches;
-        const confidence = clamp(hasPricingSignal && isTargetProduct ? 0.85 : 0.25, 0, 1);
+        const confidence = clamp(hasNumericPricingSignal && isTargetProduct ? 0.85 : 0.25, 0, 1);
 
         const notes = [
-          "AI-first Stagehand flow executed against AllProColor.",
+          "AI-routed Stagehand flow executed against AllProColor with deterministic configurator selection.",
           ...navigationNotes,
           ...extractionNotes,
           isTargetProduct ? "Confirmed target product context." : `Detected different product context: ${productMatch.detectedProduct}.`
@@ -239,7 +315,7 @@ export class AllProColorAdapter implements VendorAdapter {
 
         const result: QuoteResult = {
           vendorId: this.vendorId,
-          status: hasPricingSignal && isTargetProduct ? "success" : "failed",
+          status: hasNumericPricingSignal && isTargetProduct ? "success" : "failed",
           price: parsedPrice,
           priceText,
           currency: parsedPrice ? inferCurrency(`${priceText ?? ""} ${shippingText ?? ""}`) : undefined,
@@ -251,7 +327,7 @@ export class AllProColorAdapter implements VendorAdapter {
           finishedAtIso: new Date().toISOString(),
           attemptCount: attempt,
           errorMessage:
-            hasPricingSignal && isTargetProduct
+            hasNumericPricingSignal && isTargetProduct
               ? undefined
               : !isTargetProduct
                 ? `Extracted quote from non-target product context: ${productMatch.detectedProduct}`
@@ -506,51 +582,1188 @@ function fitToTerminalWidth(value: string): string {
   return `${value.slice(0, max - 3)}...`;
 }
 
-function getProductIntent(productType: QuoteRequest["productType"]): {
-  categoryName: string;
-  productName: string;
-} {
-  switch (productType) {
+function getProductIntent(request: QuoteRequest): ProductIntent {
+  const rawQuery = normalizeUserProductQuery(request.productQuery);
+  const query = extractProductSearchPhrase(rawQuery);
+  switch (request.productType) {
     case "business-cards":
       return {
+        productType: request.productType,
         categoryName: "Business Cards Category",
-        productName: "Business Card"
+        productName: "Business Card",
+        query: query || "business cards"
       };
     case "postcards":
       return {
+        productType: request.productType,
         categoryName: "POSTCARD Category",
-        productName: "Postcard"
+        productName: "Postcard",
+        query: query || "postcards"
       };
     case "brochures":
       return {
+        productType: request.productType,
         categoryName: "Brochure Category",
-        productName: "Brochures"
+        productName: "Brochures",
+        query: query || "brochures"
       };
     case "flyers":
       return {
+        productType: request.productType,
         categoryName: "Flyer Category",
-        productName: "Club Flyers"
+        productName: "Club Flyers",
+        query: query || "flyers"
       };
     case "door-hanger":
       return {
+        productType: request.productType,
         categoryName: "Door Hanger Category",
-        productName: "Door Hanger"
+        productName: "Door Hanger",
+        query: query || "door hanger"
       };
     case "calendar":
       return {
+        productType: request.productType,
         categoryName: "Calendars",
-        productName: "Calendars"
+        productName: "Calendars",
+        query: query || "calendar"
       };
     default:
       return {
-        categoryName: "Business Cards Category",
-        productName: "Business Card"
+        productType: request.productType,
+        categoryName: "Buy Printing",
+        productName: query || rawQuery || "custom product",
+        query: query || rawQuery || "custom product"
       };
   }
 }
 
+function normalizeUserProductQuery(query: string | undefined): string {
+  return (query ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractProductSearchPhrase(rawQuery: string): string {
+  if (!rawQuery) {
+    return "";
+  }
+
+  const cleaned = rawQuery
+    .replace(/\b[0-9]+(?:,[0-9]{3})*\b/g, " ")
+    .replace(/\b[0-9]+(?:\.[0-9]+)?\s*[xX]\s*[0-9]+(?:\.[0-9]+)?\b/g, " ")
+    .replace(/\b[0-9]+(?:\.[0-9]+)?\s*(?:oz|pt|lb|gsm|mil)\b/g, " ")
+    .replace(/\b[0-9]+\s*\/\s*[0-9]+\b/g, " ")
+    .replace(
+      /\b(qty|quantity|pcs|pieces|pt|lb|gsm|oz|gloss|matte|cardstock|stock|material|color|sides|side|single|double|sided|one|two|finish|turnaround|postal|shipping|economy|fast|faster|crazy|front|back|x)\b/g,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return cleaned || rawQuery;
+}
+
+function shouldUseDeterministicAllProFlow(_request: QuoteRequest): boolean {
+  const flag = (process.env.ALLPROCOLOR_DETERMINISTIC ?? "1").trim().toLowerCase();
+  return !(flag === "0" || flag === "false" || flag === "off");
+}
+
+async function navigateToConfiguratorWithAiRouting(
+  session: StagehandSession,
+  request: QuoteRequest,
+  intent: ProductIntent,
+  stepTimeoutMs: number,
+  notes: string[]
+): Promise<void> {
+  const targetCandidate = await resolveProductUrlWithAiStrict(session, request, intent, stepTimeoutMs, notes);
+
+  await withTimeout(session.page.goto(targetCandidate.url), stepTimeoutMs, "Open AI-routed product URL");
+  await sleep(700);
+  await maybeResolveCategoryIntoChildProductWithAiStrict(session, intent, stepTimeoutMs, notes);
+
+  const dismissed = await dismissKnownAllProOverlays(session).catch(() => []);
+  if (dismissed.length > 0) {
+    notes.push(`AI-routed page overlay dismiss applied: ${dismissed.join(", ")}.`);
+  }
+
+  const profile = await detectConfiguratorProfile(session).catch(() => "unknown");
+  if (profile === "unknown") {
+    throw new Error(`AI-routed URL did not expose a known configurator profile: ${session.page.url()}`);
+  }
+
+  notes.push(`AI routing opened target configurator URL: ${session.page.url()} (${profile})`);
+}
+
+async function resolveProductUrlWithAiStrict(
+  session: StagehandSession,
+  request: QuoteRequest,
+  intent: ProductIntent,
+  stepTimeoutMs: number,
+  notes: string[]
+): Promise<ProductCandidate> {
+  if (request.productUrl && /^https?:\/\//i.test(request.productUrl)) {
+    notes.push(`Using explicit product URL provided in request: ${request.productUrl}`);
+    return {
+      label: "Explicit Request URL",
+      url: request.productUrl,
+      source: "search",
+      pageKind: "configurator"
+    };
+  }
+
+  const candidates = await collectAiRoutingCandidates(session, intent, stepTimeoutMs, notes);
+  if (candidates.length === 0) {
+    throw new Error(`AI router found no candidates for query "${intent.query}".`);
+  }
+
+  const rejectedUrls = new Set<string>();
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const selected = await chooseBestProductCandidateWithAi(candidates, intent, rejectedUrls);
+    if (!selected) {
+      break;
+    }
+
+    const verification = await verifyRoutedProductCandidateWithAi(intent, selected.candidate);
+    if (verification.matches && verification.confidence >= 0.6) {
+      notes.push(
+        `AI routing accepted ${selected.candidate.label} -> ${selected.candidate.url} (confidence ${verification.confidence.toFixed(2)}).`
+      );
+      return selected.candidate;
+    }
+
+    rejectedUrls.add(selected.candidate.url);
+    notes.push(
+      `AI routing rejected candidate ${selected.candidate.label} -> ${selected.candidate.url} (attempt ${attempt}/2): ${verification.reason}`
+    );
+  }
+
+  throw new Error(`AI router could not confidently resolve a product URL for "${intent.query}".`);
+}
+
+async function collectAiRoutingCandidates(
+  session: StagehandSession,
+  intent: ProductIntent,
+  stepTimeoutMs: number,
+  notes: string[]
+): Promise<ProductCandidate[]> {
+  const candidates: ProductCandidate[] = [];
+
+  const menuCandidates = await collectMenuProductCandidates(session).catch(() => []);
+  candidates.push(...menuCandidates);
+
+  const searchQueries = buildRoutingSearchQueries(intent);
+  for (const searchQuery of searchQueries) {
+    const searchUrl = `https://allprocolor.com/search?s=${encodeURIComponent(searchQuery)}`;
+    await withTimeout(session.page.goto(searchUrl), stepTimeoutMs, `Search product URL (${searchQuery})`).catch(
+      () => undefined
+    );
+    await sleep(400);
+    const searchCandidates = await collectSearchProductCandidates(session).catch(() => []);
+    candidates.push(...searchCandidates);
+  }
+
+  const deduped = dedupeProductCandidates(candidates);
+  notes.push(`AI routing gathered ${deduped.length} candidate URLs.`);
+  return deduped;
+}
+
+function buildRoutingSearchQueries(intent: ProductIntent): string[] {
+  const values = [intent.query, intent.productName, extractProductSearchPhrase(intent.query), intent.productType]
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0);
+
+  const normalized = new Set<string>();
+  for (const value of values) {
+    const compact = value.replace(/\s+/g, " ").trim().toLowerCase();
+    if (compact.length < 3) {
+      continue;
+    }
+    normalized.add(compact);
+    if (compact.endsWith("s") && compact.length > 4) {
+      normalized.add(compact.slice(0, -1));
+    }
+  }
+
+  return [...normalized].slice(0, 6);
+}
+
+async function chooseBestProductCandidateWithAi(
+  candidates: ProductCandidate[],
+  intent: ProductIntent,
+  rejectedUrls: Set<string>
+): Promise<{ candidate: ProductCandidate; reason: string; confidence: number } | undefined> {
+  const available = candidates.filter((candidate) => !rejectedUrls.has(candidate.url));
+  if (available.length === 0) {
+    return undefined;
+  }
+
+  const decision = await callNanoGptJsonSchema<AiRoutingChoice>({
+    prompt: [
+      "You are the product router for a print-quote automation system.",
+      `Requested product type: ${intent.productType}`,
+      `Requested product name: ${intent.productName}`,
+      `User product query: ${intent.query}`,
+      "Select the single best URL from candidates.",
+      "Always prioritize exact product-family match over adjacent products.",
+      "For postcards: if the user did NOT explicitly mention EDDM, Every Door Direct Mail, direct mail, or mailing service, avoid EDDM/direct-mail postcard products.",
+      "Prefer direct configurator product pages over category/listing pages when both are available.",
+      "Candidates:",
+      ...available.map(
+        (candidate, index) =>
+          `${index}: label=${candidate.label} | url=${candidate.url} | source=${candidate.source} | kind=${candidate.pageKind}`
+      )
+    ].join("\n"),
+    schema: {
+      type: "object",
+      properties: {
+        index: { type: ["number", "null"] },
+        confidence: { type: "number" },
+        reason: { type: "string" }
+      },
+      required: ["index", "confidence", "reason"],
+      additionalProperties: false
+    }
+  });
+
+  if (!Number.isInteger(decision.index)) {
+    return undefined;
+  }
+
+  const index = decision.index as number;
+  if (index < 0 || index >= available.length) {
+    return undefined;
+  }
+
+  return {
+    candidate: available[index],
+    reason: decision.reason,
+    confidence: clamp(decision.confidence ?? 0, 0, 1)
+  };
+}
+
+async function verifyRoutedProductCandidateWithAi(
+  intent: ProductIntent,
+  candidate: ProductCandidate
+): Promise<AiRoutingVerification> {
+  return callNanoGptJsonSchema<AiRoutingVerification>({
+    prompt: [
+      "Validate whether this selected product URL matches the requested user intent.",
+      `Requested product type: ${intent.productType}`,
+      `Requested product name: ${intent.productName}`,
+      `User product query: ${intent.query}`,
+      `Selected candidate label: ${candidate.label}`,
+      `Selected candidate url: ${candidate.url}`,
+      "Return matches=true only when this candidate is clearly the same product family requested by the user.",
+      "For postcards: if query does not explicitly mention EDDM/direct-mail, reject EDDM/direct-mail routes.",
+      "Reject unrelated products (example: photo products for postcard requests)."
+    ].join("\n"),
+    schema: {
+      type: "object",
+      properties: {
+        matches: { type: "boolean" },
+        confidence: { type: "number" },
+        reason: { type: "string" }
+      },
+      required: ["matches", "confidence", "reason"],
+      additionalProperties: false
+    }
+  });
+}
+
+async function collectMenuProductCandidates(session: StagehandSession): Promise<ProductCandidate[]> {
+  const links = await session.page.evaluate(() => {
+    const anchors = Array.from(document.querySelectorAll(".getli a, #nav-accordion .getli a"));
+    return anchors
+      .map((anchor) => {
+        if (!(anchor instanceof HTMLAnchorElement)) {
+          return null;
+        }
+        const url = anchor.href?.trim();
+        if (!url || !url.startsWith("http")) {
+          return null;
+        }
+        const label = (anchor.textContent || "").replace(/\s+/g, " ").trim();
+        if (!label) {
+          return null;
+        }
+        return { label, url };
+      })
+      .filter((item): item is { label: string; url: string } => Boolean(item));
+  });
+
+  return dedupeProductCandidates(
+    links.map((item) => ({
+      ...item,
+      source: "menu" as const,
+      pageKind: inferPageKind(item.label, item.url)
+    }))
+  );
+}
+
+async function collectSearchProductCandidates(session: StagehandSession): Promise<ProductCandidate[]> {
+  const links = await session.page.evaluate(() => {
+    const anchors = Array.from(document.querySelectorAll(".allProductBlock ul.productSection li h3 a"));
+    return anchors
+      .map((anchor) => {
+        if (!(anchor instanceof HTMLAnchorElement)) {
+          return null;
+        }
+        const url = anchor.href?.trim();
+        if (!url || !url.startsWith("http")) {
+          return null;
+        }
+        const label = (anchor.textContent || "").replace(/\s+/g, " ").trim();
+        if (!label) {
+          return null;
+        }
+        return { label, url };
+      })
+      .filter((item): item is { label: string; url: string } => Boolean(item));
+  });
+
+  return dedupeProductCandidates(
+    links.map((item) => ({
+      ...item,
+      source: "search" as const,
+      pageKind: inferPageKind(item.label, item.url)
+    }))
+  );
+}
+
+function dedupeProductCandidates(candidates: ProductCandidate[]): ProductCandidate[] {
+  const map = new Map<string, ProductCandidate>();
+  for (const candidate of candidates) {
+    if (!candidate.url.startsWith("https://allprocolor.com")) {
+      continue;
+    }
+    if (/\/(Login|Register|ShoppingCart|MyHome|Profile|faq)/i.test(candidate.url)) {
+      continue;
+    }
+    if (!map.has(candidate.url)) {
+      map.set(candidate.url, candidate);
+    }
+  }
+  return [...map.values()];
+}
+
+function inferPageKind(label: string, url: string): ProductCandidate["pageKind"] {
+  const lowerLabel = label.toLowerCase();
+  const lowerUrl = url.toLowerCase();
+  if (lowerLabel.includes("category") || lowerUrl.includes("factorycategories?")) {
+    return "category";
+  }
+  if (lowerUrl.includes("signslist?categoryid=") && !lowerUrl.includes("subcate=")) {
+    return "listing";
+  }
+  return "configurator";
+}
+
+async function maybeResolveCategoryIntoChildProductWithAiStrict(
+  session: StagehandSession,
+  intent: ProductIntent,
+  stepTimeoutMs: number,
+  notes: string[]
+): Promise<void> {
+  const state = await session.page.evaluate(() => {
+    const hasStandardControls = Boolean(document.querySelector("#Quantity, #ProductSizeId, #PaperStockId"));
+    const hasBannerControls = Boolean(document.querySelector("#subCate, #productID, input[name='sizeType']"));
+    const categoryLinks = Array.from(document.querySelectorAll(".allProductBlock ul.productSection li h3 a"))
+      .map((anchor) => {
+        if (!(anchor instanceof HTMLAnchorElement)) {
+          return null;
+        }
+        const url = anchor.href?.trim();
+        const label = (anchor.textContent || "").replace(/\s+/g, " ").trim();
+        if (!url || !label) {
+          return null;
+        }
+        return { url, label };
+      })
+      .filter((item): item is { url: string; label: string } => Boolean(item));
+
+    return {
+      hasStandardControls,
+      hasBannerControls,
+      categoryLinks
+    };
+  });
+
+  if (state.hasStandardControls || state.hasBannerControls || state.categoryLinks.length === 0) {
+    return;
+  }
+
+  const candidates: ProductCandidate[] = state.categoryLinks.map((link) => ({
+    ...link,
+    source: "category",
+    pageKind: inferPageKind(link.label, link.url)
+  }));
+
+  const rejectedUrls = new Set<string>();
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const selected = await chooseBestProductCandidateWithAi(candidates, intent, rejectedUrls);
+    if (!selected) {
+      break;
+    }
+
+    const verification = await verifyRoutedProductCandidateWithAi(intent, selected.candidate);
+    if (verification.matches && verification.confidence >= 0.6) {
+      await withTimeout(session.page.goto(selected.candidate.url), stepTimeoutMs, "Open AI-routed child product URL");
+      await sleep(500);
+      notes.push(
+        `AI routing resolved category page to child product: ${selected.candidate.label} -> ${selected.candidate.url}`
+      );
+      return;
+    }
+
+    rejectedUrls.add(selected.candidate.url);
+    notes.push(
+      `AI routing rejected category child candidate ${selected.candidate.label} -> ${selected.candidate.url} (attempt ${attempt}/2): ${verification.reason}`
+    );
+  }
+
+  throw new Error(`AI router could not confidently resolve a child product from category page: ${session.page.url()}`);
+}
+
+async function detectConfiguratorProfile(session: StagehandSession): Promise<"standard" | "banner" | "unknown"> {
+  return session.page.evaluate(() => {
+    const hasStandard = Boolean(document.querySelector("#Quantity, #ProductSizeId, #PaperStockId"));
+    const hasBanner = Boolean(
+      document.querySelector("#subCate") &&
+        (document.querySelector("#productID") || document.querySelector("input[name='sizeType']"))
+    );
+
+    if (hasBanner) {
+      return "banner" as const;
+    }
+    if (hasStandard || document.querySelector("input.com_radio[name='turnaround']")) {
+      return "standard" as const;
+    }
+    return "unknown" as const;
+  });
+}
+
+async function hasAllProConfiguratorControls(session: StagehandSession): Promise<boolean> {
+  return session.page.evaluate(() => {
+    const quantity = document.querySelector("#Quantity");
+    const size = document.querySelector("#ProductSizeId");
+    const stock = document.querySelector("#PaperStockId");
+    return Boolean(quantity && size && stock);
+  });
+}
+
+async function configureAndExtractQuoteDeterministically(
+  session: StagehandSession,
+  request: QuoteRequest,
+  stepTimeoutMs: number,
+  notes: string[],
+  onProgress?: (step: number, total: number, message: string) => void
+): Promise<ExtractedQuote | undefined> {
+  const profile = await detectConfiguratorProfile(session).catch(() => "unknown");
+  if (profile === "banner") {
+    return configureBannerQuoteDeterministically(session, request, stepTimeoutMs, notes, onProgress);
+  }
+
+  if (profile === "unknown") {
+    notes.push("Deterministic configuration skipped: unsupported configurator profile.");
+    return undefined;
+  }
+
+  const totalSteps = 6;
+  onProgress?.(1, totalSteps, "Applying deterministic quantity");
+  if (typeof request.quantity === "number" && request.quantity > 0) {
+    await selectConfiguratorOptionByPatterns(
+      session,
+      "#Quantity",
+      buildQuantityPatterns(request.quantity),
+      "quantity",
+      notes
+    );
+  } else {
+    notes.push("Deterministic quantity: no requested quantity provided; leaving default.");
+  }
+  await sleep(900);
+
+  onProgress?.(2, totalSteps, "Applying deterministic size");
+  if (request.size) {
+    await selectConfiguratorOptionByPatterns(
+      session,
+      "#ProductSizeId",
+      buildSizePatterns(request.size),
+      "size",
+      notes
+    );
+  } else {
+    notes.push("Deterministic size: no requested size provided; leaving default.");
+  }
+  await sleep(1000);
+
+  onProgress?.(3, totalSteps, "Applying deterministic paper stock");
+  if (request.paperStock) {
+    await selectConfiguratorOptionByPatterns(
+      session,
+      "#PaperStockId",
+      buildStockPatterns(request.paperStock),
+      "stock",
+      notes
+    );
+  } else {
+    notes.push("Deterministic stock: no requested stock provided; leaving default.");
+  }
+  await sleep(1100);
+
+  onProgress?.(4, totalSteps, "Applying deterministic coating and sides");
+  await selectConfiguratorOptionByPatterns(
+    session,
+    "#CoatingId",
+    buildCoatingPatterns(request),
+    "coating",
+    notes
+  );
+
+  if (request.colorSpec) {
+    await selectAnyConfiguratorOptionByPatterns(
+      session,
+      [
+        "#SidesId",
+        "#Sides",
+        "#ColorSpec",
+        "#Color",
+        "select[name='Color']",
+        "select[name*='Color']",
+        "select[id*='Color']",
+        "select[name*='Side']",
+        "select[id*='Side']"
+      ],
+      buildColorPatterns(request.colorSpec),
+      "color",
+      notes
+    );
+  } else {
+    notes.push("Deterministic color: no requested color/sides provided; leaving default.");
+  }
+  await sleep(1200);
+
+  onProgress?.(5, totalSteps, "Selecting deterministic turnaround");
+  await waitForTurnaroundOptions(session, Math.min(stepTimeoutMs, 20000));
+  await selectTurnaroundOption(session, request.turnaround, notes);
+  await sleep(1200);
+
+  onProgress?.(6, totalSteps, "Extracting deterministic quote summary");
+  const extracted = await waitForDeterministicQuoteSummary(session, stepTimeoutMs, notes);
+  if (extracted && hasNumericPriceText(extracted.priceText)) {
+    notes.push("Deterministic configurator extraction produced a numeric price.");
+  }
+
+  return extracted;
+}
+
+async function configureBannerQuoteDeterministically(
+  session: StagehandSession,
+  request: QuoteRequest,
+  stepTimeoutMs: number,
+  notes: string[],
+  onProgress?: (step: number, total: number, message: string) => void
+): Promise<ExtractedQuote | undefined> {
+  const totalSteps = 6;
+
+  onProgress?.(1, totalSteps, "Applying deterministic banner quantity");
+  if (typeof request.quantity === "number" && request.quantity > 0) {
+    const setQty = await session.page
+      .evaluate((quantity) => {
+        const quantityInputs = Array.from(
+          document.querySelectorAll("input[name='image_quantity[]'], input#quantity, input[id^='image_quantity']")
+        );
+        if (quantityInputs.length === 0) {
+          return false;
+        }
+        for (const element of quantityInputs) {
+          if (!(element instanceof HTMLInputElement)) {
+            continue;
+          }
+          element.focus();
+          element.value = String(quantity);
+          element.dispatchEvent(new Event("input", { bubbles: true }));
+          element.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        return true;
+      }, request.quantity)
+      .catch(() => false);
+
+    notes.push(setQty ? `Deterministic banner quantity: set to ${request.quantity}.` : "Deterministic banner quantity: control not found.");
+  } else {
+    notes.push("Deterministic banner quantity: no requested quantity provided; leaving default.");
+  }
+  await sleep(800);
+
+  onProgress?.(2, totalSteps, "Applying deterministic banner size");
+  if (request.size) {
+    const selectedStandardSize = await selectConfiguratorOptionByPatterns(
+      session,
+      "#productID",
+      buildSizePatterns(request.size),
+      "banner size",
+      notes
+    );
+
+    if (!selectedStandardSize) {
+      const dims = parseSizeToDimensions(request.size);
+      if (dims) {
+        const appliedCustom = await session.page
+          .evaluate(({ width, height }) => {
+            const sizeTypeCustom = document.querySelector("#exampleRadios2") as HTMLInputElement | null;
+            if (sizeTypeCustom) {
+              sizeTypeCustom.click();
+              sizeTypeCustom.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+
+            const widthFeet = Math.floor(width);
+            const widthInches = Math.round((width - widthFeet) * 12);
+            const heightFeet = Math.floor(height);
+            const heightInches = Math.round((height - heightFeet) * 12);
+
+            const assign = (selector: string, value: number): boolean => {
+              const input = document.querySelector(selector);
+              if (!(input instanceof HTMLInputElement)) {
+                return false;
+              }
+              input.value = String(value);
+              input.dispatchEvent(new Event("input", { bubbles: true }));
+              input.dispatchEvent(new Event("change", { bubbles: true }));
+              return true;
+            };
+
+            const ok =
+              assign("#customWidthFeet", widthFeet) &&
+              assign("#customWidthInch", widthInches) &&
+              assign("#customHeightFeet", heightFeet) &&
+              assign("#customHeightInch", heightInches);
+            return ok;
+          }, dims)
+          .catch(() => false);
+
+        notes.push(
+          appliedCustom
+            ? `Deterministic banner size: applied custom dimensions ${request.size}.`
+            : "Deterministic banner size: could not apply custom dimensions."
+        );
+      }
+    }
+  } else {
+    notes.push("Deterministic banner size: no requested size provided; leaving default.");
+  }
+  await sleep(900);
+
+  onProgress?.(3, totalSteps, "Applying deterministic banner material");
+  if (request.paperStock) {
+    await selectConfiguratorOptionByPatterns(
+      session,
+      "#subCate",
+      buildStockPatterns(request.paperStock),
+      "banner material",
+      notes
+    );
+  } else {
+    notes.push("Deterministic banner material: no requested stock/material provided; leaving default.");
+  }
+  await sleep(900);
+
+  onProgress?.(4, totalSteps, "Applying deterministic banner sides/finish");
+  if (request.colorSpec) {
+    await selectConfiguratorOptionByPatterns(
+      session,
+      "#sides",
+      buildColorPatterns(request.colorSpec),
+      "banner sides",
+      notes
+    );
+  }
+  if (request.finish) {
+    await selectAnyConfiguratorOptionByPatterns(
+      session,
+      ["#welding", "#grommets", "#pole_pocket"],
+      [request.finish],
+      "banner finishing",
+      notes
+    );
+  }
+  await sleep(900);
+
+  onProgress?.(5, totalSteps, "Selecting deterministic banner turnaround");
+  await waitForAnyTurnaroundOptions(session, Math.min(stepTimeoutMs, 18000));
+  await selectTurnaroundOptionByNames(session, ["turnaround", "custom_turnaround"], request.turnaround, notes);
+  await sleep(1100);
+
+  onProgress?.(6, totalSteps, "Extracting deterministic banner quote summary");
+  const extracted = await waitForDeterministicQuoteSummary(session, stepTimeoutMs, notes);
+  if (extracted && hasNumericPriceText(extracted.priceText)) {
+    notes.push("Deterministic banner extraction produced a numeric price.");
+  }
+
+  return extracted;
+}
+
+function parseSizeToDimensions(size: string): { width: number; height: number } | undefined {
+  const match = size.match(/([0-9]+(?:\.[0-9]+)?)\s*[xX]\s*([0-9]+(?:\.[0-9]+)?)/);
+  if (!match) {
+    return undefined;
+  }
+  const width = Number.parseFloat(match[1]);
+  const height = Number.parseFloat(match[2]);
+  if (Number.isNaN(width) || Number.isNaN(height)) {
+    return undefined;
+  }
+  return { width, height };
+}
+
+function buildQuantityPatterns(quantity: number): string[] {
+  const base = String(quantity);
+  const withComma = quantity.toLocaleString("en-US");
+  return [base, withComma, withComma.replace(/,/g, " ")];
+}
+
+function buildSizePatterns(size: string): string[] {
+  const compact = size.replace(/\s+/g, "");
+  return [size, compact, compact.replace("x", " x "), compact.replace("x", "X")];
+}
+
+function buildStockPatterns(stock: string): string[] {
+  const patterns = [stock];
+  const normalized = stock.toLowerCase();
+  if (normalized.includes("14pt") && normalized.includes("gloss")) {
+    patterns.push("16pt c2s", "16pt c2s cardstock", "16 pt c2s");
+  }
+  return patterns;
+}
+
+function buildCoatingPatterns(request: QuoteRequest): string[] {
+  const patterns: string[] = [];
+  if (request.finish) {
+    patterns.push(request.finish);
+  }
+
+  const stock = (request.paperStock ?? "").toLowerCase();
+  if (stock.includes("gloss")) {
+    patterns.push("gloss", "uv", "high gloss");
+  }
+
+  return patterns;
+}
+
+function buildColorPatterns(colorSpec: QuoteRequest["colorSpec"]): string[] {
+  const normalized = (colorSpec ?? "").toLowerCase();
+  if (normalized.includes("4/0") || normalized.includes("single") || normalized.includes("one side")) {
+    return ["4/0", "one side", "single side", "single sided", "front only"];
+  }
+
+  if (normalized.includes("4/4") || normalized.includes("double") || normalized.includes("both")) {
+    return ["4/4", "two side", "double side", "double sided", "both side", "full color both"];
+  }
+
+  return ["4/4", "two side", "double side", "double sided", "both side", "full color both"];
+}
+
+async function selectConfiguratorOptionByPatterns(
+  session: StagehandSession,
+  selector: string,
+  patterns: string[],
+  label: string,
+  notes: string[]
+): Promise<boolean> {
+  if (patterns.length === 0) {
+    return false;
+  }
+
+  const result = await session.page.evaluate(
+    ({ selector: query, patterns: preferredPatterns }) => {
+      const normalize = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      const targetPatterns = preferredPatterns.map((item) => normalize(item)).filter(Boolean);
+      const select = document.querySelector(query);
+
+      if (!(select instanceof HTMLSelectElement)) {
+        return { applied: false, reason: "missing_control", selectedText: null };
+      }
+
+      const options = Array.from(select.options)
+        .map((option) => ({
+          value: option.value,
+          text: (option.textContent || "").trim(),
+          normalized: normalize(option.textContent || "")
+        }))
+        .filter((option) => option.value && option.normalized.length > 0);
+
+      const chooseByAllTokens = options.find((option) =>
+        targetPatterns.some((pattern) => {
+          const tokens = pattern.split(" ").filter(Boolean);
+          return tokens.length > 0 && tokens.every((token) => option.normalized.includes(token));
+        })
+      );
+      const chooseByAnyToken = options.find((option) =>
+        targetPatterns.some((pattern) => {
+          const tokens = pattern.split(" ").filter(Boolean);
+          return tokens.length > 0 && tokens.some((token) => option.normalized.includes(token));
+        })
+      );
+
+      const selected = chooseByAllTokens ?? chooseByAnyToken;
+      if (!selected) {
+        return {
+          applied: false,
+          reason: "no_match",
+          selectedText: select.options[select.selectedIndex]?.textContent?.trim() ?? null
+        };
+      }
+
+      const changed = select.value !== selected.value;
+      select.value = selected.value;
+      select.dispatchEvent(new Event("input", { bubbles: true }));
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      return {
+        applied: true,
+        changed,
+        selectedText: selected.text
+      };
+    },
+    { selector, patterns }
+  );
+
+  if (result.applied) {
+    notes.push(`Deterministic ${label}: selected ${result.selectedText ?? "(unknown)"}.`);
+    return true;
+  }
+
+  notes.push(`Deterministic ${label}: ${result.reason}.`);
+  return false;
+}
+
+async function selectAnyConfiguratorOptionByPatterns(
+  session: StagehandSession,
+  selectors: string[],
+  patterns: string[],
+  label: string,
+  notes: string[]
+): Promise<boolean> {
+  for (const selector of selectors) {
+    const selected = await selectConfiguratorOptionByPatterns(session, selector, patterns, label, notes).catch(
+      () => false
+    );
+    if (selected) {
+      return true;
+    }
+  }
+
+  notes.push(`Deterministic ${label}: no compatible control found.`);
+  return false;
+}
+
+async function waitForTurnaroundOptions(session: StagehandSession, timeoutMs: number): Promise<void> {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    const count = await session.page.evaluate(
+      () => document.querySelectorAll("input.com_radio[name='turnaround']").length
+    );
+    if (count > 0) {
+      return;
+    }
+    await sleep(600);
+  }
+}
+
+async function waitForAnyTurnaroundOptions(session: StagehandSession, timeoutMs: number): Promise<void> {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    const count = await session.page.evaluate(
+      () =>
+        document.querySelectorAll("input.com_radio[name='turnaround'], input.com_radio[name='custom_turnaround']").length
+    );
+    if (count > 0) {
+      return;
+    }
+    await sleep(600);
+  }
+}
+
+async function selectTurnaroundOption(
+  session: StagehandSession,
+  requestedTurnaround: string | undefined,
+  notes: string[]
+): Promise<boolean> {
+  return selectTurnaroundOptionByNames(session, ["turnaround"], requestedTurnaround, notes);
+}
+
+async function selectTurnaroundOptionByNames(
+  session: StagehandSession,
+  names: string[],
+  requestedTurnaround: string | undefined,
+  notes: string[]
+): Promise<boolean> {
+  const result = await session.page.evaluate(({ requested, turnaroundNames }) => {
+    const normalize = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const selector = turnaroundNames.map((name) => `input.com_radio[name='${name}']`).join(",");
+    const radios = Array.from(document.querySelectorAll(selector));
+    if (radios.length === 0) {
+      return { applied: false, reason: "missing_turnaround" };
+    }
+
+    const rows = radios.map((radio, index) => {
+      const row = radio.closest("tr");
+      const text = (row?.textContent || (radio.parentElement?.textContent ?? "")).replace(/\s+/g, " ").trim();
+      return {
+        index,
+        checked: (radio as HTMLInputElement).checked,
+        text,
+        normalized: normalize(text)
+      };
+    });
+
+    const requestedTokens = normalize(requested ?? "")
+      .split(" ")
+      .filter(Boolean);
+
+    const byAllTokens = rows.find(
+      (row) => requestedTokens.length > 0 && requestedTokens.every((token) => row.normalized.includes(token))
+    );
+    const byAnyTokens = rows.find(
+      (row) => requestedTokens.length > 0 && requestedTokens.some((token) => row.normalized.includes(token))
+    );
+    const nonCallRows = rows.filter((row) => !row.normalized.includes("please call"));
+    const checkedNonCall = nonCallRows.find((row) => row.checked);
+    const firstNonCall = nonCallRows[0];
+    const alreadyChecked = rows.find((row) => row.checked);
+    const target =
+      byAllTokens ??
+      byAnyTokens ??
+      checkedNonCall ??
+      firstNonCall ??
+      alreadyChecked ??
+      rows[0];
+    const radio = radios[target.index] as HTMLInputElement;
+
+    radio.click();
+    radio.dispatchEvent(new Event("input", { bubbles: true }));
+    radio.dispatchEvent(new Event("change", { bubbles: true }));
+    return { applied: true, selectedText: target.text || null };
+  }, { requested: requestedTurnaround ?? "", turnaroundNames: names });
+
+  if (!result.applied) {
+    notes.push(`Deterministic turnaround: ${result.reason}.`);
+    return false;
+  }
+
+  notes.push(`Deterministic turnaround: selected ${result.selectedText ?? "default option"}.`);
+  return true;
+}
+
+async function waitForDeterministicQuoteSummary(
+  session: StagehandSession,
+  stepTimeoutMs: number,
+  notes: string[]
+): Promise<ExtractedQuote | undefined> {
+  const startedAt = Date.now();
+  let last: ExtractedQuote | undefined;
+
+  while (Date.now() - startedAt < stepTimeoutMs) {
+    const extracted = await extractQuoteFromDom(session).catch(() => undefined);
+    if (extracted) {
+      last = extracted;
+      if (hasNumericPriceText(extracted.priceText)) {
+        return extracted;
+      }
+    }
+    await sleep(800);
+  }
+
+  if (!last) {
+    notes.push("Deterministic quote summary extractor returned no data.");
+    return undefined;
+  }
+
+  notes.push("Deterministic quote summary extractor did not detect numeric pricing before timeout.");
+  return last;
+}
+
+async function extractQuoteFromDom(session: StagehandSession): Promise<ExtractedQuote> {
+  return session.page.evaluate(() => {
+    const readText = (selector: string): string | null => {
+      const element = document.querySelector(selector);
+      if (!element) {
+        return null;
+      }
+      const text = element.textContent?.replace(/\s+/g, " ").trim();
+      return text && text.length > 0 ? text : null;
+    };
+
+    const readInputValue = (selector: string): string | null => {
+      const element = document.querySelector(selector);
+      if (!(element instanceof HTMLInputElement)) {
+        return null;
+      }
+      const value = element.value?.replace(/\s+/g, " ").trim();
+      return value && value.length > 0 ? value : null;
+    };
+
+    const normalizeMoney = (value: string | null): string | null => {
+      if (!value) {
+        return null;
+      }
+      if (/\$\s*\d/.test(value)) {
+        return value;
+      }
+      const numeric = Number.parseFloat(value.replace(/[^\d.]/g, ""));
+      if (Number.isNaN(numeric) || numeric <= 0) {
+        return null;
+      }
+      return `$${numeric.toFixed(2)}`;
+    };
+
+    const selectedOptions = Array.from(
+      document.querySelectorAll(
+        "select.widgetOptions, #subCate, #productID, #sides, #welding, #grommets, #pole_pocket"
+      )
+    )
+      .map((select) => {
+        if (!(select instanceof HTMLSelectElement)) {
+          return null;
+        }
+        const selected = select.options[select.selectedIndex];
+        const label = selected?.textContent?.replace(/\s+/g, " ").trim();
+        return label && label.length > 0 ? label : null;
+      })
+      .filter((value): value is string => Boolean(value));
+
+    const selectedTurnaround = (() => {
+      const checked = document.querySelector(
+        "input.com_radio[name='turnaround']:checked, input.com_radio[name='custom_turnaround']:checked"
+      );
+      if (!(checked instanceof HTMLInputElement)) {
+        return null;
+      }
+      const row = checked.closest("tr");
+      const text = row?.textContent?.replace(/\s+/g, " ").trim();
+      return text && text.length > 0 ? text : null;
+    })();
+
+    const productName =
+      readText("h1") ||
+      readText(".prodetail_name h1") ||
+      document.title.replace(/\s*\|.*$/, "").replace(/\s+/g, " ").trim() ||
+      null;
+
+    const printPrice = readText("#printPrice") || readText("#totalPriceDisplay");
+    const totalPrice = readText("#totalPrintPrice") || readText("#totalPriceDisplay");
+    const hiddenPrintPrice = normalizeMoney(readInputValue("#prodBasicPrice"));
+    const hiddenTotalPrice = normalizeMoney(readInputValue("#prodFinalPrice"));
+    const hiddenShippingPrice = normalizeMoney(readInputValue("#ship_price"));
+
+    const shippingText = readText("#div_ups") || hiddenShippingPrice || readText("#ship_price") || readText("#shipping_price");
+    const turnaroundText = readText("#shipdate") || readText("#shipping_date_html") || readText("#turnaround_name_html") || selectedTurnaround;
+
+    const pageSignals = [
+      readText("#printPrice"),
+      readText("#totalPrintPrice"),
+      readText("#totalPriceDisplay"),
+      readText("#shipdate"),
+      readText("#shipping_date_html"),
+      readText("#turnaround_name_html"),
+      readText("#tableTurnPrice")
+    ]
+      .filter((value): value is string => Boolean(value))
+      .join(" | ");
+
+    const selectedConfiguration = [...selectedOptions, selectedTurnaround]
+      .filter((value): value is string => Boolean(value))
+      .join(" | ");
+
+    return {
+      productName,
+      selectedConfiguration: selectedConfiguration || null,
+      priceText: totalPrice || printPrice || hiddenTotalPrice || hiddenPrintPrice,
+      shippingText,
+      turnaroundText,
+      additionalChargesText: null,
+      pageSignals: pageSignals || null
+    };
+  });
+}
+
+async function assessRequestedProductMatchHeuristic(
+  session: StagehandSession,
+  intent: ProductIntent
+): Promise<{ matches: boolean; detectedProduct: string; evidence: string }> {
+  const url = session.page.url();
+  const title = await session.page.title().catch(() => "");
+  const bodyText = await session.page
+    .evaluate(() => (document.body?.innerText ?? "").replace(/\s+/g, " ").trim().slice(0, 4000))
+    .catch(() => "");
+
+  const normalize = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const targetTokens = normalize(`${intent.productName} ${intent.query ?? ""}`)
+    .split(" ")
+    .filter((token) => token.length > 2 && !/\d/.test(token));
+  const signal = normalize(`${url} ${title} ${bodyText}`);
+  const matchedTokens = targetTokens.filter((token) => signal.includes(token));
+  const hasTargetTokens =
+    targetTokens.length > 0 &&
+    matchedTokens.length >= Math.max(1, Math.ceil(targetTokens.length * 0.6));
+  const businessCardShortcut = targetTokens.includes("business") && targetTokens.includes("card")
+    ? signal.includes("business card")
+    : false;
+  const clearlyWrongSurface =
+    url.toLowerCase().includes("/login") ||
+    url === "https://allprocolor.com/" ||
+    signal.includes("sign in") && signal.includes("my apc");
+
+  const matches = (hasTargetTokens || businessCardShortcut) && !clearlyWrongSurface;
+  const detectedProduct = title.trim() || (matches ? intent.productName : "unknown");
+  const evidence = `url=${url} | title=${title}`;
+
+  return { matches, detectedProduct, evidence };
+}
+
+async function dismissKnownAllProOverlays(session: StagehandSession): Promise<string[]> {
+  return session.page.evaluate(() => {
+    const dismissed: string[] = [];
+    const clickIfVisible = (selector: string, label: string): void => {
+      const element = document.querySelector(selector);
+      if (!(element instanceof HTMLElement)) {
+        return;
+      }
+      const style = window.getComputedStyle(element);
+      const visible = style.display !== "none" && style.visibility !== "hidden";
+      if (!visible) {
+        return;
+      }
+      element.click();
+      dismissed.push(label);
+    };
+
+    clickIfVisible("#signIn .close", "signIn modal");
+    clickIfVisible("#fgotPass .close", "forgotPass modal");
+    clickIfVisible("#designItNow .close", "design modal");
+    clickIfVisible("#mySidenav .closebtn", "side nav");
+
+    const overlay = document.querySelector("#myOverlay") as HTMLElement | null;
+    if (overlay && window.getComputedStyle(overlay).display !== "none") {
+      overlay.style.display = "none";
+      dismissed.push("search overlay");
+    }
+
+    const backdrops = Array.from(document.querySelectorAll(".modal-backdrop"));
+    if (backdrops.length > 0) {
+      for (const backdrop of backdrops) {
+        backdrop.remove();
+      }
+      dismissed.push("modal backdrop");
+    }
+
+    return dismissed;
+  });
+}
+
 function buildNavigationInstruction(
-  intent: { categoryName: string; productName: string },
+  intent: ProductIntent,
   hasCredentials: boolean
 ): string {
   return [
@@ -564,7 +1777,7 @@ function buildNavigationInstruction(
   ].join(" ");
 }
 
-function buildNavigationInstructionRetry(intent: { categoryName: string; productName: string }): string {
+function buildNavigationInstructionRetry(intent: ProductIntent): string {
   return [
     "Navigation retry with explicit menu path:",
     "1) Open the top menu item `Buy Printing`.",
@@ -575,15 +1788,44 @@ function buildNavigationInstructionRetry(intent: { categoryName: string; product
   ].join(" ");
 }
 
+function formatRequestedOptionSummary(request: QuoteRequest): string {
+  const parts: string[] = [];
+  if (typeof request.quantity === "number" && request.quantity > 0) {
+    parts.push(`quantity ${request.quantity}`);
+  }
+  if (request.size) {
+    parts.push(`size ${request.size}`);
+  }
+  if (request.paperStock) {
+    parts.push(`stock/material ${request.paperStock}`);
+  }
+  if (request.colorSpec) {
+    parts.push(`color/sides ${request.colorSpec}`);
+  }
+  if (request.finish) {
+    parts.push(`finish ${request.finish}`);
+  }
+  if (request.turnaround) {
+    parts.push(`turnaround ${request.turnaround}`);
+  }
+  if (request.postalCode) {
+    parts.push(`postal code ${request.postalCode}`);
+  }
+
+  if (parts.length === 0) {
+    return "Use the product defaults and extract the currently visible instant-quote pricing.";
+  }
+
+  return parts.join(", ");
+}
+
 function buildConfiguratorInstruction(
-  intent: { categoryName: string; productName: string },
+  intent: ProductIntent,
   request: QuoteRequest
 ): string {
   return [
     `You are on the ${intent.productName} configurator. Set options for this quote request:`,
-    `quantity ${request.quantity}, size ${request.size}, stock ${request.paperStock}, color ${request.colorSpec}`,
-    request.finish ? `, finish ${request.finish}` : "",
-    request.turnaround ? `, turnaround ${request.turnaround}` : "",
+    formatRequestedOptionSummary(request),
     ".",
     "Important: this configurator updates dynamically after option changes; options may appear/disappear and prices refresh asynchronously.",
     "After each option change, wait until the UI stabilizes before continuing.",
@@ -597,7 +1839,7 @@ function buildConfiguratorInstruction(
 
 async function navigateToConfiguratorWithRetries(
   session: StagehandSession,
-  intent: { categoryName: string; productName: string },
+  intent: ProductIntent,
   credentials: AllProLoginCredentials | undefined,
   stepTimeoutMs: number,
   notes: string[]
@@ -698,7 +1940,7 @@ async function navigateToConfiguratorWithRetries(
 
 async function configureAndExtractQuote(
   session: StagehandSession,
-  intent: { categoryName: string; productName: string },
+  intent: ProductIntent,
   request: QuoteRequest,
   stepTimeoutMs: number,
   notes: string[],
@@ -820,7 +2062,7 @@ async function configureAndExtractQuote(
 
 async function recoverFromLoginIfNeeded(
   session: StagehandSession,
-  intent: { categoryName: string; productName: string },
+  intent: ProductIntent,
   credentials: AllProLoginCredentials | undefined,
   stepTimeoutMs: number,
   notes: string[]
@@ -856,6 +2098,19 @@ async function dismissLoginPromptIfPresent(
   stepTimeoutMs: number,
   notes: string[]
 ): Promise<void> {
+  const dismissed = await dismissKnownAllProOverlays(session).catch(() => []);
+  if (dismissed.length > 0) {
+    notes.push(`Dismissed known overlays: ${dismissed.join(", ")}.`);
+    return;
+  }
+
+  const allowAiDismiss = ["1", "true", "yes", "on"].includes(
+    (process.env.ALLPROCOLOR_AI_MODAL_DISMISS ?? "0").trim().toLowerCase()
+  );
+  if (!allowAiDismiss) {
+    return;
+  }
+
   await withTimeout(
     session.page.act(
       "If a login/sign-in popup, modal, or overlay is visible, close it or choose continue-as-guest. If none is visible, do nothing. Perform one action at most."
@@ -887,7 +2142,7 @@ function hasNumericPriceText(value: string | null | undefined): boolean {
 
 async function analyzeQuoteProgress(
   session: StagehandSession,
-  intent: { categoryName: string; productName: string },
+  intent: ProductIntent,
   request: QuoteRequest
 ): Promise<QuoteProgressState> {
   const pageUrl = session.page.url();
@@ -921,7 +2176,7 @@ async function analyzeQuoteProgress(
       "You are controlling a print quote configurator workflow.",
       `Target category: ${intent.categoryName}`,
       `Target product: ${intent.productName}`,
-      `Requested options: quantity=${request.quantity}, size=${request.size}, stock=${request.paperStock}, color=${request.colorSpec}${request.finish ? `, finish=${request.finish}` : ""}${request.turnaround ? `, turnaround=${request.turnaround}` : ""}.`,
+      `Requested options: ${formatRequestedOptionSummary(request)}.`,
       `Current URL: ${pageUrl}`,
       `Current title: ${pageTitle}`,
       "Determine whether current page is the requested target product configurator.",
@@ -976,11 +2231,12 @@ async function assessRequestedConfigMatch(
   return callNanoGptJsonSchema<RequestedConfigMatch>({
     prompt: [
       "Determine whether the currently displayed priced configuration matches the requested quote configuration.",
-      `Requested: productType=${request.productType}, quantity=${request.quantity}, size=${request.size}, stock=${request.paperStock}, color=${request.colorSpec}${request.finish ? `, finish=${request.finish}` : ""}${request.turnaround ? `, turnaround=${request.turnaround}` : ""}.`,
+      `Requested: productType=${request.productType}, productQuery=${request.productQuery ?? "n/a"}, options=${formatRequestedOptionSummary(request)}.`,
       `Current URL: ${pageUrl}`,
       `Current title: ${pageTitle}`,
       `Extracted summary: ${JSON.stringify(extracted)}`,
-      "Match should be true only when quantity, size, and color/sides match requested values, and stock is either exact or closest available substitute when exact stock is not offered.",
+      "Match should be true when all explicitly requested fields match. Ignore fields that were not specified in the request.",
+      "For stock/material, nearest visible substitute is acceptable when exact option does not exist.",
       "If mismatch, provide one concise nextAction to move dropdown selections toward requested config while staying on current product page.",
       "Visible page text sample:",
       pageText.slice(0, 9000)
@@ -1041,6 +2297,16 @@ async function extractQuoteWithRetries(
   stepTimeoutMs: number,
   notes: string[]
 ): Promise<ExtractedQuote> {
+  try {
+    const extractedFromDom = await extractQuoteFromDom(session);
+    if (hasPricingSignal(extractedFromDom)) {
+      notes.push("Used deterministic DOM extractor for quote details.");
+      return extractedFromDom;
+    }
+  } catch (error) {
+    notes.push(`Deterministic DOM extractor failed: ${asErrorMessage(error)}`);
+  }
+
   const instructions = [
     "Extract quote details from the currently visible product configurator and return ONLY valid JSON with keys: productName, selectedConfiguration, priceText, shippingText, turnaroundText, additionalChargesText, pageSignals. Use exact visible text. priceText must be a numeric money amount (example: $38.70). If no numeric money amount is visible, set priceText to null.",
     "Return ONLY valid JSON with keys: priceText, shippingText, turnaroundText, selectedConfiguration, pageSignals. Use exact text from visible quote summary area. priceText must be numeric money text (like $38.70) or null if not visible."
@@ -1211,7 +2477,7 @@ async function extractQuoteFromPageTextWithLlm(
 
 async function assessRequestedProductMatch(
   session: StagehandSession,
-  intent: { categoryName: string; productName: string }
+  intent: ProductIntent
 ): Promise<{ matches: boolean; detectedProduct: string; evidence: string }> {
   const pageUrl = session.page.url();
   const pageTitle = await session.page.title().catch(() => "");
@@ -1220,6 +2486,7 @@ async function assessRequestedProductMatch(
   return callNanoGptJsonSchema<{ matches: boolean; detectedProduct: string; evidence: string }>({
     prompt: [
       `Target product should be ${intent.productName} under ${intent.categoryName}.`,
+      `User product query: ${intent.query}.`,
       `Current URL: ${pageUrl}`,
       `Current title: ${pageTitle}`,
       "Determine if the current page is actually the target product configurator.",
@@ -1250,7 +2517,7 @@ async function callNanoGptJsonSchema<T>(args: {
   }
 
   const baseUrl = process.env.NANO_GPT_BASE_URL ?? "https://nano-gpt.com/api/v1";
-  const configuredModel = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct";
+  const configuredModel = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
   const model = stripOpenAiPrefix(configuredModel);
 
   const response = await fetch(`${baseUrl}/responses`, {
@@ -1296,10 +2563,11 @@ async function callNanoGptJsonSchema<T>(args: {
 }
 
 function stripOpenAiPrefix(model: string): string {
-  if (!model.startsWith("openai/")) {
-    return model;
+  const trimmed = model.trim();
+  if (!trimmed.startsWith("openai/")) {
+    return trimmed;
   }
-  return model.slice("openai/".length);
+  return trimmed.slice("openai/".length);
 }
 
 function normalizeExtractedText(value: string | null | undefined): string | undefined {

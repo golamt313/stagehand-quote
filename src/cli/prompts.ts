@@ -4,6 +4,18 @@ import { config } from "../config.js";
 import { ProductType, QuoteRequest } from "../types.js";
 import { makeRunId } from "../utils.js";
 
+interface NormalizedNaturalQuote {
+  productType: ProductType;
+  productQuery: string;
+  quantity?: number;
+  size?: string;
+  paperStock?: string;
+  colorSpec?: string;
+  finish?: string;
+  turnaround?: string;
+  postalCode?: string;
+}
+
 interface PromptOption<T> {
   label: string;
   value: T;
@@ -14,6 +26,31 @@ export async function collectQuoteRequest(): Promise<QuoteRequest> {
   try {
     output.write("\nLocal-first quote run\n");
     output.write("---------------------\n");
+
+    const naturalInput = await askOptionalText(
+      rl,
+      "Describe the quote in natural language (optional, press Enter for guided prompts)"
+    );
+    if (naturalInput) {
+      const normalized = await normalizeNaturalLanguageQuote(naturalInput);
+      const parallelizeVendors = await askYesNo(rl, "Run vendors in parallel?", false);
+
+      return {
+        runId: makeRunId(),
+        requestedAtIso: new Date().toISOString(),
+        productType: normalized.productType,
+        productQuery: normalized.productQuery,
+        quantity: normalized.quantity,
+        size: normalized.size,
+        paperStock: normalized.paperStock,
+        colorSpec: normalized.colorSpec,
+        finish: normalized.finish,
+        turnaround: normalized.turnaround,
+        postalCode: normalized.postalCode,
+        vendors: config.defaultVendors,
+        parallelizeVendors
+      };
+    }
 
     const productType = await askSelect(rl, "Product", [
       { label: "Business Cards", value: "business-cards" as const },
@@ -35,6 +72,7 @@ export async function collectQuoteRequest(): Promise<QuoteRequest> {
       runId: makeRunId(),
       requestedAtIso: new Date().toISOString(),
       productType,
+      productQuery: productTypeToDisplayName(productType),
       quantity: productOptions.quantity,
       size: productOptions.size,
       paperStock: productOptions.paperStock,
@@ -47,6 +85,194 @@ export async function collectQuoteRequest(): Promise<QuoteRequest> {
     };
   } finally {
     rl.close();
+  }
+}
+
+export async function normalizeNaturalLanguageQuote(inputText: string): Promise<NormalizedNaturalQuote> {
+  const llmResult = await parseNaturalLanguageQuoteWithLlm(inputText).catch(() => undefined);
+  const regexResult = parseNaturalLanguageQuoteWithRegex(inputText);
+  const llmProductQuery = isMeaningfulProductQuery(llmResult?.productQuery) ? llmResult?.productQuery : undefined;
+  const merged = {
+    ...regexResult,
+    ...llmResult,
+    productQuery: (llmProductQuery ?? regexResult.productQuery ?? inputText).trim()
+  };
+
+  const productType = mapProductType(merged.productType, merged.productQuery);
+  return {
+    productType,
+    productQuery: merged.productQuery,
+    quantity: merged.quantity,
+    size: merged.size,
+    paperStock: merged.paperStock,
+    colorSpec: merged.colorSpec,
+    finish: merged.finish,
+    turnaround: merged.turnaround,
+    postalCode: merged.postalCode
+  };
+}
+
+function isMeaningfulProductQuery(value: string | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+  const normalized = value.replace(/[^a-z0-9]+/gi, " ").trim();
+  return normalized.length >= 3;
+}
+
+async function parseNaturalLanguageQuoteWithLlm(
+  inputText: string
+): Promise<Partial<NormalizedNaturalQuote> | undefined> {
+  const apiKey = process.env.NANO_GPT_API_KEY ?? process.env.OPENAI_API_KEY;
+  if (!apiKey) {
+    return undefined;
+  }
+
+  const baseUrl = process.env.NANO_GPT_BASE_URL ?? "https://nano-gpt.com/api/v1";
+  const configuredModel = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
+  const model = configuredModel.startsWith("openai/") ? configuredModel.slice("openai/".length) : configuredModel;
+
+  const schema = {
+    type: "object",
+    properties: {
+      productQuery: { type: "string" },
+      productType: {
+        type: "string",
+        enum: ["business-cards", "postcards", "brochures", "flyers", "door-hanger", "calendar", "custom"]
+      },
+      quantity: { type: ["number", "null"] },
+      size: { type: ["string", "null"] },
+      paperStock: { type: ["string", "null"] },
+      colorSpec: { type: ["string", "null"] },
+      finish: { type: ["string", "null"] },
+      turnaround: { type: ["string", "null"] },
+      postalCode: { type: ["string", "null"] }
+    },
+    required: ["productQuery", "productType", "quantity", "size", "paperStock", "colorSpec", "finish", "turnaround", "postalCode"],
+    additionalProperties: false
+  };
+
+  const response = await fetch(`${baseUrl}/responses`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({
+      model,
+      input: [
+        "Normalize this print quote request into structured fields.",
+        "Extract product name/type, quantity, size, stock, color spec, finish, turnaround, and postal code when present.",
+        "If a field is not stated, return null.",
+        `User input: ${inputText}`
+      ].join("\n"),
+      text: {
+        format: {
+          type: "json_schema",
+          name: "normalized_quote",
+          schema
+        }
+      }
+    })
+  });
+
+  if (!response.ok) {
+    return undefined;
+  }
+
+  const payload = (await response.json()) as {
+    output?: Array<{
+      content?: Array<{ type?: string; text?: string }>;
+    }>;
+  };
+
+  const text = payload.output?.[0]?.content?.find((item) => item.type === "output_text")?.text;
+  if (!text) {
+    return undefined;
+  }
+
+  const parsed = JSON.parse(text) as {
+    productQuery?: string;
+    productType?: ProductType;
+    quantity?: number | null;
+    size?: string | null;
+    paperStock?: string | null;
+    colorSpec?: string | null;
+    finish?: string | null;
+    turnaround?: string | null;
+    postalCode?: string | null;
+  };
+
+  return {
+    productType: parsed.productType,
+    productQuery: parsed.productQuery,
+    quantity: parsed.quantity ?? undefined,
+    size: parsed.size ?? undefined,
+    paperStock: parsed.paperStock ?? undefined,
+    colorSpec: parsed.colorSpec ?? undefined,
+    finish: parsed.finish ?? undefined,
+    turnaround: parsed.turnaround ?? undefined,
+    postalCode: parsed.postalCode ?? undefined
+  };
+}
+
+function parseNaturalLanguageQuoteWithRegex(inputText: string): Partial<NormalizedNaturalQuote> {
+  const text = inputText.replace(/\s+/g, " ").trim();
+  const quantityMatch = text.match(/\b(?:qty|quantity|pieces|pcs)?\s*([0-9]{2,6}(?:,[0-9]{3})*)\b/i);
+  const sizeMatch = text.match(/\b([0-9]+(?:\.[0-9]+)?)\s*[xX]\s*([0-9]+(?:\.[0-9]+)?)\b/);
+  const colorMatch = text.match(/\b([0-9])\s*\/\s*([0-9])\b/);
+  const postalMatch = text.match(/\b\d{5}(?:-\d{4})?\b/);
+
+  return {
+    productType: mapProductType(undefined, text),
+    productQuery: text,
+    quantity: quantityMatch ? Number.parseInt(quantityMatch[1].replace(/,/g, ""), 10) : undefined,
+    size: sizeMatch ? `${sizeMatch[1]} x ${sizeMatch[2]}` : undefined,
+    colorSpec: colorMatch ? `${colorMatch[1]}/${colorMatch[2]}` : undefined,
+    postalCode: postalMatch ? postalMatch[0] : undefined
+  };
+}
+
+function mapProductType(_rawType: ProductType | undefined, query: string): ProductType {
+  const normalized = query.toLowerCase();
+  if (normalized.includes("business card") || normalized.includes("biz card")) {
+    return "business-cards";
+  }
+  if (normalized.includes("postcard")) {
+    return "postcards";
+  }
+  if (normalized.includes("brochure")) {
+    return "brochures";
+  }
+  if (normalized.includes("flyer")) {
+    return "flyers";
+  }
+  if (normalized.includes("door hanger")) {
+    return "door-hanger";
+  }
+  if (normalized.includes("calendar")) {
+    return "calendar";
+  }
+
+  return "custom";
+}
+
+function productTypeToDisplayName(productType: ProductType): string {
+  switch (productType) {
+    case "business-cards":
+      return "business cards";
+    case "postcards":
+      return "postcards";
+    case "brochures":
+      return "brochures";
+    case "flyers":
+      return "flyers";
+    case "door-hanger":
+      return "door hanger";
+    case "calendar":
+      return "calendar";
+    default:
+      return "custom product";
   }
 }
 

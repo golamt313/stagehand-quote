@@ -4,9 +4,9 @@ Local-first AI quote automation scaffold using Stagehand and TypeScript.
 
 ## What this includes
 
-- Interactive CLI prompts for quote job input (product first, then product-specific options)
+- Interactive CLI prompts for quote input, including natural-language normalization
 - Canonical request/response contracts for vendor-neutral orchestration
-- AllProColor adapter scaffold with AI-first Stagehand navigation
+- AllProColor adapter with deterministic any-product URL resolution, category drilldown, and profile-aware configuration
 - Anti-bot default policy: mark vendor as blocked and continue
 - Local artifacts for every run (`request.json`, per-vendor `raw.json`, `result.json`, and `report.json`)
 
@@ -33,14 +33,17 @@ Optional AllProColor credentials can be set if you want automatic login recovery
 
 - `ALLPROCOLOR_EMAIL`
 - `ALLPROCOLOR_PASSWORD`
+- `ALLPROCOLOR_DETERMINISTIC=1` (default; enables deterministic configurator option selection after AI routing)
+- `ALLPROCOLOR_AI_MODAL_DISMISS=0` (default; set to `1` to let AI try closing unknown modals)
+- `ALLPROCOLOR_AI_CONFIG_FALLBACK=1` (default; set to `0` to disable AI configuration fallback if deterministic flow cannot find price)
 
 If these are not set, the bot continues without login and routes back to product pages.
 
 Default LLM settings are preconfigured for nano-gpt OpenAI-compatible routing:
 
 - `NANO_GPT_BASE_URL=https://nano-gpt.com/api/v1`
-- `STAGEHAND_MODEL=openai/moonshotai/kimi-k2-instruct`
-- `STAGEHAND_JSON_FALLBACK_MODEL=openai/moonshotai/kimi-k2-instruct` (optional compatibility fallback for Stagehand act/extract)
+- `STAGEHAND_MODEL=openai/moonshotai/kimi-k2-instruct-0711`
+- `STAGEHAND_JSON_FALLBACK_MODEL=openai/moonshotai/kimi-k2-instruct-0711` (optional compatibility fallback for Stagehand act/extract)
 
 Terminal logging behavior:
 
@@ -49,7 +52,7 @@ Terminal logging behavior:
 - Set `STAGEHAND_INTERNAL_LOGS=1` only if you want internal Stagehand logs for debugging.
 - Configure heartbeat interval for in-progress lines with `QUOTE_PROGRESS_HEARTBEAT_MS` (default `4000`).
 
-Why the `openai/` prefix matters: Stagehand parses `provider/model` for aiSDK routing. Even though nano-gpt routes to Moonshot behind the scenes, the transport is OpenAI-compatible, so Stagehand must see provider `openai`.
+Model IDs can be passed as plain Nano-GPT IDs (for example `moonshotai/kimi-k2-instruct-0711` or `claude-haiku-4-5-20251001`) or with provider prefixes (for example `openai/...`, `anthropic/...`). The integration preserves known aiSDK provider prefixes (`openai`, `anthropic`, etc.); otherwise it normalizes to `openai/<model-id>` for Nano-GPT OpenAI-compatible routing.
 
 Note: structured extraction/analysis uses strict JSON schema responses. If Stagehand `act`/`extract` receives invalid JSON from a model, we automatically retry with `STAGEHAND_JSON_FALLBACK_MODEL`.
 
@@ -66,11 +69,37 @@ Run a non-interactive default quote (1000 business cards, 3.5 x 2, 16pt C2S, bot
 npm start -- --default
 ```
 
+Run a natural-language quote request (auto-resolves product URL from product name/query):
+
+```bash
+npm start -- --query "2500 door hanger 4.25 x 11 14pt gloss 4/4"
+```
+
 Override model per run by passing a nano-gpt model ID:
 
 ```bash
 npm start -- --default --model moonshotai/kimi-k2-instruct-0711
 ```
+
+Equivalent order that also works:
+
+```bash
+npm start -- --model moonshotai/kimi-k2-instruct-0711 --default
+```
+
+You can also use npm shorthand without the extra `--` separator:
+
+```bash
+npm start --model minimax/minimax-m2.1
+```
+
+Note: some npm versions print a warning for this shorthand. The most stable form is still:
+
+```bash
+npm start -- --model minimax/minimax-m2.1
+```
+
+If you mix shorthand and script args (for example `npm start --model moonshotai/kimi-k2-instruct-0711 -- --default`), npm may not forward `--default` as a raw CLI arg. The app now also honors npm config flags like `npm_config_default=true` so default mode still applies.
 
 You can also pass full provider-form model IDs:
 
@@ -78,9 +107,9 @@ You can also pass full provider-form model IDs:
 npm start -- --default --model openai/moonshotai/kimi-k2-instruct-0711
 ```
 
-Note: the CLI auto-prefixes `openai/` for model IDs you pass without a provider prefix.
+Note: model IDs without a provider prefix are normalized to `openai/<model-id>` for Stagehand transport compatibility.
 
-Interactive mode (`npm start`) now supports these product prompt flows on AllProColor:
+Interactive guided mode (`npm start`) supports these product prompt flows on AllProColor:
 
 - Business Cards
 - Postcards
@@ -105,7 +134,10 @@ Including:
 
 ## Notes
 
-- The AllProColor adapter currently runs in strict AI mode for navigation, configuration, and extraction.
-- Navigation intent tells the agent to start from home, use top menu categories, then open the target product configurator.
+- Natural-language product requests are normalized, then routed by AI to the best AllProColor product URL from discovered menu/search candidates.
+- Routing uses AI verification and hard-fails when no candidate can be confidently matched after two AI attempts.
+- Category/listing URLs are automatically drilled down to a direct child product configurator when possible.
+- The adapter detects configurator profile at runtime (`standard_m13` vs `banner`) and applies profile-specific deterministic selectors.
+- If deterministic extraction cannot produce numeric pricing, AI fallback can continue configuration/extraction (controlled by `ALLPROCOLOR_AI_CONFIG_FALLBACK`).
 - If anti-bot or challenge pages appear, this v1 policy marks the vendor as `blocked`.
 - Sinalite remains available in code but is not the default flow while login handling is deferred.

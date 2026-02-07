@@ -1,7 +1,7 @@
 import "dotenv/config";
 import path from "node:path";
 import { config } from "./config.js";
-import { collectQuoteRequest } from "./cli/prompts.js";
+import { collectQuoteRequest, normalizeNaturalLanguageQuote } from "./cli/prompts.js";
 import { runQuoteRequest } from "./orchestrator.js";
 import type { QuoteRequest } from "./types.js";
 import { makeRunId } from "./utils.js";
@@ -14,13 +14,18 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (options.model) {
-    process.env.STAGEHAND_MODEL = options.model;
-    process.env.STAGEHAND_JSON_FALLBACK_MODEL = options.model;
-    process.stdout.write(`Using model override: ${options.model}\n`);
+  const modelOverride = resolveModelOverride(options);
+  if (modelOverride) {
+    process.env.STAGEHAND_MODEL = modelOverride;
+    process.env.STAGEHAND_JSON_FALLBACK_MODEL = modelOverride;
+    process.stdout.write(`Using model override: ${modelOverride}\n`);
   }
 
-  const request = options.defaultQuote ? buildDefaultQuoteRequest() : await collectQuoteRequest();
+  const request = options.query
+    ? await buildQueryQuoteRequest(options.query)
+    : options.defaultQuote
+      ? buildDefaultQuoteRequest()
+      : await collectQuoteRequest();
   const report = await runQuoteRequest(request);
 
   process.stdout.write("\nQuote run complete\n");
@@ -47,12 +52,35 @@ async function main(): Promise<void> {
 interface CliOptions {
   defaultQuote: boolean;
   model?: string;
+  query?: string;
   help: boolean;
+}
+
+function resolveModelOverride(options: CliOptions): string | undefined {
+  const cliModel = options.model?.trim();
+  if (cliModel) {
+    return cliModel;
+  }
+
+  const npmConfigModel = process.env.npm_config_model?.trim();
+  if (npmConfigModel && npmConfigModel !== "true" && npmConfigModel !== "false") {
+    return npmConfigModel;
+  }
+
+  return undefined;
+}
+
+function looksLikeModelId(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return false;
+  }
+  return trimmed.includes("/");
 }
 
 function parseCliOptions(args: string[]): CliOptions {
   const options: CliOptions = {
-    defaultQuote: false,
+    defaultQuote: readNpmBooleanConfig("npm_config_default"),
     help: false
   };
 
@@ -79,9 +107,34 @@ function parseCliOptions(args: string[]): CliOptions {
       options.model = arg.slice("--model=".length);
       continue;
     }
+
+    if (arg === "--query" && args[idx + 1]) {
+      options.query = args[idx + 1];
+      idx += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--query=")) {
+      options.query = arg.slice("--query=".length);
+      continue;
+    }
+
+    if (
+      !arg.startsWith("-") &&
+      !options.model &&
+      (looksLikeModelId(arg) || process.env.npm_config_model === "true")
+    ) {
+      options.model = arg;
+      continue;
+    }
   }
 
   return options;
+}
+
+function readNpmBooleanConfig(name: string): boolean {
+  const raw = process.env[name]?.trim().toLowerCase();
+  return raw === "true" || raw === "1";
 }
 
 function buildDefaultQuoteRequest(): QuoteRequest {
@@ -89,6 +142,7 @@ function buildDefaultQuoteRequest(): QuoteRequest {
     runId: makeRunId(),
     requestedAtIso: new Date().toISOString(),
     productType: "business-cards",
+    productQuery: "business cards",
     quantity: 1000,
     size: "3.5 x 2",
     paperStock: "16pt C2S Cardstock",
@@ -98,13 +152,34 @@ function buildDefaultQuoteRequest(): QuoteRequest {
   };
 }
 
+async function buildQueryQuoteRequest(query: string): Promise<QuoteRequest> {
+  const normalized = await normalizeNaturalLanguageQuote(query);
+  return {
+    runId: makeRunId(),
+    requestedAtIso: new Date().toISOString(),
+    productType: normalized.productType,
+    productQuery: normalized.productQuery,
+    quantity: normalized.quantity,
+    size: normalized.size,
+    paperStock: normalized.paperStock,
+    colorSpec: normalized.colorSpec,
+    finish: normalized.finish,
+    turnaround: normalized.turnaround,
+    postalCode: normalized.postalCode,
+    vendors: ["allprocolor"],
+    parallelizeVendors: false
+  };
+}
+
 function printHelp(): void {
   process.stdout.write("stagehand-quote options:\n");
   process.stdout.write("  --default            Run default quote without prompts\n");
+  process.stdout.write("  --query <text>       Run a natural-language quote query\n");
   process.stdout.write("  --model <model-id>   Override STAGEHAND_MODEL for this run\n");
   process.stdout.write("  --help, -h           Show this help\n\n");
   process.stdout.write("Example:\n");
   process.stdout.write("  npm start -- --default --model moonshotai/kimi-k2-instruct-0711\n");
+  process.stdout.write("  npm start --model minimax/minimax-m2.1\n");
 }
 
 function truncateForTerminal(value: string, max: number): string {
