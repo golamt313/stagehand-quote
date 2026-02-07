@@ -1,0 +1,22 @@
+{
+  "name": "stagehand-quote",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first AI quote automation scaffold",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prestart": "npm run build",
+    "start": "node dist/index.js",
+    "dev": "node --enable-source-maps --loader ts-node/esm src/index.ts"
+  },
+  "dependencies": {
+    "@browserbasehq/stagehand": "3.0.8",
+    "dotenv": "^16.4.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.8.3"
+  }
+}
