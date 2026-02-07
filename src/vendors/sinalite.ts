@@ -1,7 +1,14 @@
 import path from "node:path";
 import { inferBlockedReason, isAntiBotText } from "../antiBot.js";
 import { createStagehandSession } from "../stagehand/client.js";
-import { QuoteRequest, QuoteResult, RetryPolicy, VendorQuoteRaw } from "../types.js";
+import {
+  QuoteRequest,
+  QuoteResult,
+  RetryPolicy,
+  VendorQuoteRaw,
+  VendorOptionDiscoveryRequest,
+  VendorOptionDiscoveryResult
+} from "../types.js";
 import { asErrorMessage, clamp, ensureDir, sleep, withTimeout, writeJson } from "../utils.js";
 import { VendorAdapter } from "./base.js";
 
@@ -16,6 +23,19 @@ interface ExtractedQuote {
 
 export class SinaliteAdapter implements VendorAdapter {
   readonly vendorId = "sinalite" as const;
+
+  async discoverOptions(
+    request: VendorOptionDiscoveryRequest,
+    _retryPolicy: RetryPolicy
+  ): Promise<VendorOptionDiscoveryResult> {
+    return {
+      vendorId: this.vendorId,
+      productName: request.productQuery,
+      options: [],
+      notes: ["Option discovery is not implemented for Sinalite yet."],
+      errorMessage: "unsupported_discovery"
+    };
+  }
 
   async runQuote(request: QuoteRequest, runDir: string, retryPolicy: RetryPolicy): Promise<QuoteResult> {
     const startedAtIso = new Date().toISOString();

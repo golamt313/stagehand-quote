@@ -2,7 +2,16 @@ import path from "node:path";
 import { inferBlockedReason, isAntiBotText } from "../antiBot.js";
 import { createStagehandSession } from "../stagehand/client.js";
 import type { StagehandSession } from "../stagehand/client.js";
-import { QuoteMatchMode, QuoteRequest, QuoteResult, RetryPolicy, VendorQuoteRaw } from "../types.js";
+import {
+  QuoteMatchMode,
+  QuoteRequest,
+  QuoteResult,
+  RetryPolicy,
+  VendorOptionDefinition,
+  VendorOptionDiscoveryRequest,
+  VendorOptionDiscoveryResult,
+  VendorQuoteRaw
+} from "../types.js";
 import { asErrorMessage, clamp, ensureDir, sleep, withTimeout, writeJson } from "../utils.js";
 import { VendorAdapter } from "./base.js";
 
@@ -87,6 +96,56 @@ const transientLineState = {
 
 export class AllProColorAdapter implements VendorAdapter {
   readonly vendorId = "allprocolor" as const;
+
+  async discoverOptions(
+    request: VendorOptionDiscoveryRequest,
+    retryPolicy: RetryPolicy
+  ): Promise<VendorOptionDiscoveryResult> {
+    const notes: string[] = [];
+    let session: StagehandSession | undefined;
+
+    try {
+      session = await createStagehandSession();
+      await withTimeout(session.page.goto("https://allprocolor.com/"), retryPolicy.stepTimeoutMs, "Open homepage");
+      await dismissLoginPromptIfPresent(session, retryPolicy.stepTimeoutMs, notes);
+
+      const quoteRequest: QuoteRequest = {
+        runId: "discovery",
+        requestedAtIso: new Date().toISOString(),
+        productType: request.productType,
+        matchMode: request.matchMode,
+        productQuery: request.productQuery,
+        productUrl: request.productUrl,
+        vendors: [this.vendorId],
+        parallelizeVendors: false
+      };
+
+      const intent = getProductIntent(quoteRequest);
+      await navigateToConfiguratorWithAiRouting(session, quoteRequest, intent, retryPolicy.stepTimeoutMs, notes);
+
+      const options = await scrapeConfiguratorOptionDefinitions(session);
+      return {
+        vendorId: this.vendorId,
+        productName: await session.page.title().catch(() => undefined),
+        pageUrl: session.page.url(),
+        options,
+        notes
+      };
+    } catch (error) {
+      return {
+        vendorId: this.vendorId,
+        productName: undefined,
+        pageUrl: session?.page.url(),
+        options: [],
+        notes,
+        errorMessage: asErrorMessage(error)
+      };
+    } finally {
+      if (session) {
+        await session.close().catch(() => undefined);
+      }
+    }
+  }
 
   async runQuote(request: QuoteRequest, runDir: string, retryPolicy: RetryPolicy): Promise<QuoteResult> {
     const startedAtIso = new Date().toISOString();
@@ -585,6 +644,221 @@ function fitToTerminalWidth(value: string): string {
   }
 
   return `${value.slice(0, max - 3)}...`;
+}
+
+async function scrapeConfiguratorOptionDefinitions(session: StagehandSession): Promise<VendorOptionDefinition[]> {
+  const discovered = await session.page.evaluate(() => {
+    const normalizeText = (value: string | null | undefined): string =>
+      (value ?? "").replace(/\s+/g, " ").trim();
+
+    const inferLabel = (element: Element, fallback: string): string => {
+      const id = (element as HTMLElement).id;
+      if (id) {
+        const forLabel = document.querySelector(`label[for='${id}']`);
+        const fromFor = normalizeText(forLabel?.textContent);
+        if (fromFor) {
+          return fromFor;
+        }
+      }
+
+      const directLabel = element.closest("label");
+      const fromDirect = normalizeText(directLabel?.textContent);
+      if (fromDirect) {
+        return fromDirect;
+      }
+
+      const row = element.closest("tr, .form-group, .option-row, .product-option");
+      if (row) {
+        const rowLabel = row.querySelector("th, td:first-child, .label, .option-title, .name");
+        const fromRow = normalizeText(rowLabel?.textContent);
+        if (fromRow) {
+          return fromRow;
+        }
+      }
+
+      return fallback;
+    };
+
+    const isVisible = (element: Element): boolean => {
+      const html = element as HTMLElement;
+      const style = window.getComputedStyle(html);
+      return style.display !== "none" && style.visibility !== "hidden";
+    };
+
+    const shouldIgnoreControl = (key: string, label: string): boolean => {
+      const combined = `${key} ${label}`.toLowerCase();
+      return /\b(global[_\s-]?keyword\d*|search[a-z0-9_]*|coupon|promo|login|password|email|cart|checkout|sort|filter|newsletter)\b/.test(
+        combined
+      );
+    };
+
+    const options: Array<{
+      key: string;
+      label: string;
+      controlType: "select" | "radio" | "checkbox" | "text" | "number" | "unknown";
+      required: boolean;
+      choices: Array<{ value: string; label: string }>;
+    }> = [];
+
+    const selects = Array.from(document.querySelectorAll("select"));
+    selects.forEach((selectElement, index) => {
+      if (!(selectElement instanceof HTMLSelectElement) || !isVisible(selectElement)) {
+        return;
+      }
+
+      const key = selectElement.id || selectElement.name || `select_${index + 1}`;
+      const label = inferLabel(selectElement, key);
+      if (shouldIgnoreControl(key, label)) {
+        return;
+      }
+      const choices = Array.from(selectElement.options)
+        .map((option) => {
+          const text = normalizeText(option.textContent) || normalizeText(option.value);
+          return {
+            value: normalizeText(option.value) || text,
+            label: text
+          };
+        })
+        .filter((choice) => choice.value.length > 0 && choice.label.length > 0)
+        .filter((choice) => !/^--\s*select/i.test(choice.label));
+
+      options.push({
+        key,
+        label,
+        controlType: "select",
+        required:
+          selectElement.required ||
+          selectElement.getAttribute("aria-required") === "true" ||
+          selectElement.className.toLowerCase().includes("required"),
+        choices
+      });
+    });
+
+    const radioMap = new Map<string, HTMLInputElement[]>();
+    const radios = Array.from(document.querySelectorAll("input[type='radio']"));
+    radios.forEach((radio) => {
+      if (!(radio instanceof HTMLInputElement) || !isVisible(radio)) {
+        return;
+      }
+      const key = radio.name || radio.id;
+      if (!key) {
+        return;
+      }
+      const current = radioMap.get(key) ?? [];
+      current.push(radio);
+      radioMap.set(key, current);
+    });
+
+    for (const [key, group] of radioMap.entries()) {
+      const label = inferLabel(group[0], key);
+      if (shouldIgnoreControl(key, label)) {
+        continue;
+      }
+      const choices = group
+        .map((radio) => {
+          const forLabel = radio.id ? document.querySelector(`label[for='${radio.id}']`) : null;
+          const text = normalizeText(forLabel?.textContent) || normalizeText(radio.value);
+          return {
+            value: normalizeText(radio.value) || text,
+            label: text
+          };
+        })
+        .filter((choice) => choice.value.length > 0 && choice.label.length > 0);
+
+      options.push({
+        key,
+        label,
+        controlType: "radio",
+        required: group.some((radio) => radio.required || radio.getAttribute("aria-required") === "true"),
+        choices
+      });
+    }
+
+    const checkboxes = Array.from(document.querySelectorAll("input[type='checkbox']"));
+    checkboxes.forEach((checkbox, index) => {
+      if (!(checkbox instanceof HTMLInputElement) || !isVisible(checkbox)) {
+        return;
+      }
+      const key = checkbox.id || checkbox.name || `checkbox_${index + 1}`;
+      const label = inferLabel(checkbox, key);
+      if (shouldIgnoreControl(key, label)) {
+        return;
+      }
+      options.push({
+        key,
+        label,
+        controlType: "checkbox",
+        required: checkbox.required || checkbox.getAttribute("aria-required") === "true",
+        choices: [
+          { value: "yes", label: "Yes" },
+          { value: "no", label: "No" }
+        ]
+      });
+    });
+
+    const textLikeInputs = Array.from(
+      document.querySelectorAll("input[type='text'], input[type='number'], textarea")
+    );
+    textLikeInputs.forEach((element, index) => {
+      if (!(element instanceof HTMLElement) || !isVisible(element)) {
+        return;
+      }
+
+      const input = element as HTMLInputElement | HTMLTextAreaElement;
+      const type = input instanceof HTMLInputElement ? (input.type === "number" ? "number" : "text") : "text";
+      const key =
+        (input as HTMLInputElement).id ||
+        (input as HTMLInputElement).name ||
+        `${type}_${index + 1}`;
+      const label = inferLabel(input, key);
+      if (shouldIgnoreControl(key, label)) {
+        return;
+      }
+
+      options.push({
+        key,
+        label,
+        controlType: type,
+        required: (input as HTMLInputElement).required || input.getAttribute("aria-required") === "true",
+        choices: []
+      });
+    });
+
+    const dedupe = new Map<string, typeof options[number]>();
+    for (const option of options) {
+      const dedupeKey = `${option.controlType}:${option.key}`.toLowerCase();
+      const existing = dedupe.get(dedupeKey);
+      if (!existing) {
+        dedupe.set(dedupeKey, option);
+        continue;
+      }
+
+      const mergedChoices = [...existing.choices, ...option.choices];
+      const seen = new Set<string>();
+      existing.choices = mergedChoices.filter((choice) => {
+        const key = `${choice.value}|${choice.label}`.toLowerCase();
+        if (seen.has(key)) {
+          return false;
+        }
+        seen.add(key);
+        return true;
+      });
+      existing.required = existing.required || option.required;
+      if (existing.label.length < option.label.length) {
+        existing.label = option.label;
+      }
+    }
+
+    return [...dedupe.values()];
+  });
+
+  return discovered.map((option) => ({
+    key: option.key,
+    label: option.label,
+    controlType: option.controlType,
+    required: option.required,
+    choices: option.choices
+  }));
 }
 
 function getProductIntent(request: QuoteRequest): ProductIntent {
@@ -1817,11 +2091,31 @@ function formatRequestedOptionSummary(request: QuoteRequest): string {
     parts.push(`postal code ${request.postalCode}`);
   }
 
+  const requestedOptions = request.requestedOptions ?? {};
+  for (const [key, value] of Object.entries(requestedOptions)) {
+    if (!value || isCoreRequestedOptionKey(key)) {
+      continue;
+    }
+    parts.push(`${humanizeOptionKey(key)} ${value}`);
+  }
+
   if (parts.length === 0) {
     return "Use the product defaults and extract the currently visible instant-quote pricing.";
   }
 
   return parts.join(", ");
+}
+
+function isCoreRequestedOptionKey(key: string): boolean {
+  return ["quantity", "size", "paperStock", "colorSpec", "finish", "turnaround", "postalCode"].includes(key);
+}
+
+function humanizeOptionKey(key: string): string {
+  return key
+    .replace(/[_-]+/g, " ")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function buildConfiguratorInstruction(

@@ -1,7 +1,8 @@
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { config } from "../config.js";
-import { ProductType, QuoteMatchMode, QuoteRequest } from "../types.js";
+import { discoverUnifiedOptions } from "../orchestrator.js";
+import { ProductType, QuoteMatchMode, QuoteRequest, UnifiedOptionField, VendorId } from "../types.js";
 import { makeRunId } from "../utils.js";
 
 interface NormalizedNaturalQuote {
@@ -62,28 +63,43 @@ export async function collectQuoteRequest(forcedMatchMode?: QuoteMatchMode): Pro
       { label: "Door Hanger", value: "door-hanger" as const },
       { label: "Calendar", value: "calendar" as const }
     ]);
-
-    const productOptions = await collectProductOptions(rl, productType);
-
-    const finish = await askOptionalText(rl, "Finish (optional)");
-    const turnaround = await askOptionalText(rl, "Turnaround (optional)");
-    const postalCode = await askOptionalText(rl, "Shipping postal code (optional)");
     const matchMode = forcedMatchMode ?? (await askQuoteMatchMode(rl, getDefaultMatchMode()));
     const parallelizeVendors = await askYesNo(rl, "Run vendors in parallel?", false);
+    const productQuery = productTypeToDisplayName(productType);
+
+    output.write("Discovering live configurator options across selected vendors...\n");
+    const discovery = await discoverUnifiedOptions({
+      productType,
+      productQuery,
+      matchMode,
+      vendors: config.defaultVendors,
+      parallelizeVendors: true
+    });
+
+    for (const vendorDiscovery of discovery.vendorDiscoveries) {
+      if (vendorDiscovery.errorMessage) {
+        output.write(
+          `  - ${vendorDiscovery.vendorId}: discovery warning: ${vendorDiscovery.errorMessage}\n`
+        );
+      }
+    }
+
+    output.write(
+      `Discovered ${discovery.fields.length} union option fields from ${discovery.vendorDiscoveries.length} vendor source(s).\n`
+    );
+
+    const selectedOptionMap = await collectDiscoveredOptionInputs(rl, discovery.fields);
+    const optionAssignments = applySelectedOptionsToRequest(selectedOptionMap);
+    const discoveredProductUrl = discovery.vendorDiscoveries.find((item) => !item.errorMessage && item.pageUrl)?.pageUrl;
 
     return {
       runId: makeRunId(),
       requestedAtIso: new Date().toISOString(),
       productType,
       matchMode,
-      productQuery: productTypeToDisplayName(productType),
-      quantity: productOptions.quantity,
-      size: productOptions.size,
-      paperStock: productOptions.paperStock,
-      colorSpec: productOptions.colorSpec,
-      finish,
-      turnaround,
-      postalCode,
+      productQuery,
+      productUrl: discoveredProductUrl,
+      ...optionAssignments,
       vendors: config.defaultVendors,
       parallelizeVendors
     };
@@ -110,6 +126,136 @@ function getDefaultMatchMode(): QuoteMatchMode {
   return normalizeMatchMode(process.env.QUOTE_MATCH_MODE) ?? "strict";
 }
 
+async function collectDiscoveredOptionInputs(
+  rl: ReturnType<typeof createInterface>,
+  fields: UnifiedOptionField[]
+): Promise<Record<string, string>> {
+  const selected: Record<string, string> = {};
+
+  for (const field of fields) {
+    const supportText = field.vendorIds.length > 0 ? ` [vendors: ${field.vendorIds.join(", ")}]` : "";
+    const requiredText = field.required ? " (required)" : "";
+
+    if (field.choices.length > 0 && field.choices.length <= 20) {
+      const value = field.required
+        ? await askSelect(
+            rl,
+            `${field.label}${requiredText}${supportText}`,
+            field.choices.map((choice) => ({ label: choice, value: choice }))
+          )
+        : await askChoiceOrSkip(rl, `${field.label}${supportText}`, field.choices);
+      if (value) {
+        selected[field.key] = value;
+      }
+      continue;
+    }
+
+    const sample = field.choices.slice(0, 8).join(" | ");
+    const sampleHint = sample ? ` [sample options: ${sample}]` : "";
+    const prompt = `${field.label}${requiredText}${supportText}${sampleHint}`;
+    const value = field.required
+      ? await askRequiredText(rl, `${prompt}: `)
+      : await askOptionalText(rl, prompt);
+    if (value) {
+      selected[field.key] = value;
+    }
+  }
+
+  return selected;
+}
+
+async function askChoiceOrSkip(
+  rl: ReturnType<typeof createInterface>,
+  label: string,
+  choices: string[]
+): Promise<string | undefined> {
+  output.write(`${label}:\n`);
+  choices.forEach((choice, idx) => {
+    output.write(`  ${idx + 1}) ${choice}\n`);
+  });
+
+  while (true) {
+    const answer = await rl.question("Choose option number (Enter to skip): ");
+    const trimmed = answer.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+
+    const idx = Number.parseInt(trimmed, 10) - 1;
+    if (!Number.isNaN(idx) && choices[idx]) {
+      return choices[idx];
+    }
+
+    output.write("Invalid option. Try again or press Enter to skip.\n");
+  }
+}
+
+function applySelectedOptionsToRequest(selected: Record<string, string>): {
+  quantity?: number;
+  size?: string;
+  paperStock?: string;
+  colorSpec?: string;
+  finish?: string;
+  turnaround?: string;
+  postalCode?: string;
+  requestedOptions?: Record<string, string>;
+} {
+  const requestedOptions: Record<string, string> = {};
+  const output: {
+    quantity?: number;
+    size?: string;
+    paperStock?: string;
+    colorSpec?: string;
+    finish?: string;
+    turnaround?: string;
+    postalCode?: string;
+    requestedOptions?: Record<string, string>;
+  } = {};
+
+  for (const [key, value] of Object.entries(selected)) {
+    if (!value) {
+      continue;
+    }
+
+    switch (key) {
+      case "quantity": {
+        const parsed = Number.parseInt(value.replace(/[^\d]/g, ""), 10);
+        if (!Number.isNaN(parsed) && parsed > 0) {
+          output.quantity = parsed;
+        }
+        break;
+      }
+      case "size":
+        output.size = value;
+        break;
+      case "paperStock":
+        output.paperStock = value;
+        break;
+      case "colorSpec":
+        output.colorSpec = value;
+        break;
+      case "finish":
+        output.finish = value;
+        break;
+      case "turnaround":
+        output.turnaround = value;
+        break;
+      case "postalCode":
+        output.postalCode = value;
+        break;
+      default:
+        requestedOptions[key] = value;
+        break;
+    }
+  }
+
+  if (Object.keys(requestedOptions).length > 0) {
+    output.requestedOptions = requestedOptions;
+  }
+
+  return output;
+}
+
 async function askQuoteMatchMode(
   rl: ReturnType<typeof createInterface>,
   defaultMode: QuoteMatchMode
@@ -129,6 +275,17 @@ async function askQuoteMatchMode(
     }
 
     output.write("Invalid mode. Enter 'strict' or 'permissive'.\n");
+  }
+}
+
+async function askRequiredText(rl: ReturnType<typeof createInterface>, prompt: string): Promise<string> {
+  while (true) {
+    const answer = await rl.question(prompt);
+    const trimmed = answer.trim();
+    if (trimmed) {
+      return trimmed;
+    }
+    output.write("This field is required. Please enter a value.\n");
   }
 }
 

@@ -123,6 +123,8 @@ Interactive guided mode (`npm start`) supports these product prompt flows on All
 - Door Hanger
 - Calendar
 
+In guided mode, the CLI now discovers live configurator controls from selected vendors first, builds a union option schema, and then prompts you using those discovered options (instead of static hardcoded product option lists).
+
 ## Run output
 
 Each run writes artifacts to:
@@ -143,6 +145,7 @@ Including:
 - Routing uses AI verification and hard-fails when no candidate can be confidently matched after two AI attempts.
 - Category/listing URLs are automatically drilled down to a direct child product configurator when possible.
 - After routing, configurator option selection is AI-driven (analyze -> act -> verify loops) with strict product-context checks.
+- Interactive option prompting uses union-mode normalization across discovered vendor option controls.
 - Match mode is user-selectable per run: `strict` fails on option mismatches, while `permissive` allows closest available substitutions.
 - Quote extraction still uses deterministic DOM reads first, with AI parsing fallback when needed.
 - If anti-bot or challenge pages appear, this v1 policy marks the vendor as `blocked`.

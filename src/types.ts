@@ -9,6 +9,52 @@ export type ProductType =
 
 export type QuoteMatchMode = "strict" | "permissive";
 
+export type VendorOptionControl = "select" | "radio" | "checkbox" | "text" | "number" | "unknown";
+
+export interface VendorOptionChoice {
+  value: string;
+  label: string;
+}
+
+export interface VendorOptionDefinition {
+  key: string;
+  label: string;
+  controlType: VendorOptionControl;
+  required: boolean;
+  choices: VendorOptionChoice[];
+}
+
+export interface VendorOptionDiscoveryRequest {
+  productType: ProductType;
+  productQuery: string;
+  productUrl?: string;
+  matchMode: QuoteMatchMode;
+}
+
+export interface VendorOptionDiscoveryResult {
+  vendorId: VendorId;
+  productName?: string;
+  pageUrl?: string;
+  options: VendorOptionDefinition[];
+  notes: string[];
+  errorMessage?: string;
+}
+
+export interface UnifiedOptionField {
+  key: string;
+  label: string;
+  required: boolean;
+  controlType: VendorOptionControl;
+  choices: string[];
+  vendorIds: VendorId[];
+}
+
+export interface UnifiedOptionDiscovery {
+  mode: "union";
+  fields: UnifiedOptionField[];
+  vendorDiscoveries: VendorOptionDiscoveryResult[];
+}
+
 export interface QuoteRequest {
   runId: string;
   requestedAtIso: string;
@@ -23,6 +69,7 @@ export interface QuoteRequest {
   finish?: string;
   turnaround?: string;
   postalCode?: string;
+  requestedOptions?: Record<string, string>;
   vendors: VendorId[];
   parallelizeVendors: boolean;
 }
