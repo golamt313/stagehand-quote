@@ -62,6 +62,7 @@ export interface QuoteRequest {
   matchMode: QuoteMatchMode;
   productQuery?: string;
   productUrl?: string;
+  vendorProductUrls?: Partial<Record<VendorId, string>>;
   quantity?: number;
   size?: string;
   paperStock?: string;

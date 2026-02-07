@@ -1,0 +1,828 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>stagehand-quote Guide</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #111827;
+      --panel-soft: #172036;
+      --text: #e5e7eb;
+      --muted: #94a3b8;
+      --accent: #22c55e;
+      --accent-soft: #0f3a23;
+      --line: #2b364f;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --mono: "Cascadia Code", "Fira Code", Consolas, "Courier New", monospace;
+      --sans: "Segoe UI", Inter, system-ui, -apple-system, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      color: var(--text);
+      background:
+        radial-gradient(1200px 500px at 15% -10%, #1d4ed8 0%, transparent 55%),
+        radial-gradient(1200px 500px at 85% -15%, #065f46 0%, transparent 55%),
+        var(--bg);
+      font-family: var(--sans);
+      line-height: 1.45;
+    }
+
+    a {
+      color: #93c5fd;
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(8px);
+      background: color-mix(in srgb, var(--bg) 80%, transparent);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .topbar-inner {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 16px;
+      display: grid;
+      gap: 10px;
+    }
+
+    .title {
+      margin: 0;
+      font-size: 1.4rem;
+      letter-spacing: 0.2px;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+
+    .search-row {
+      display: grid;
+      grid-template-columns: 1fr auto auto;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .search-input {
+      width: 100%;
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 0.95rem;
+    }
+
+    .button {
+      border: 1px solid var(--line);
+      background: var(--panel);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 9px 12px;
+      cursor: pointer;
+      font-size: 0.88rem;
+    }
+
+    .button:hover {
+      border-color: #3b82f6;
+    }
+
+    .button.primary {
+      border-color: #166534;
+      background: var(--accent-soft);
+      color: #dcfce7;
+    }
+
+    .layout {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 16px;
+      display: grid;
+      gap: 16px;
+      grid-template-columns: 260px minmax(0, 1fr);
+    }
+
+    .toc {
+      position: sticky;
+      top: 120px;
+      align-self: start;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      border-radius: 14px;
+      padding: 12px;
+    }
+
+    .toc h2 {
+      margin: 0 0 10px;
+      font-size: 0.95rem;
+    }
+
+    .toc ul {
+      margin: 0;
+      padding-left: 18px;
+      display: grid;
+      gap: 7px;
+      font-size: 0.9rem;
+    }
+
+    .content {
+      display: grid;
+      gap: 14px;
+    }
+
+    .card {
+      border: 1px solid var(--line);
+      background: var(--panel);
+      border-radius: 14px;
+      padding: 14px;
+    }
+
+    .card h2 {
+      margin: 0 0 8px;
+      font-size: 1.05rem;
+    }
+
+    .card h3 {
+      margin: 14px 0 8px;
+      font-size: 0.95rem;
+    }
+
+    .muted {
+      color: var(--muted);
+    }
+
+    .alert {
+      border-left: 3px solid var(--warn);
+      background: #3d2b0f;
+      color: #fef3c7;
+      padding: 10px 12px;
+      border-radius: 8px;
+      margin: 8px 0;
+      font-size: 0.9rem;
+    }
+
+    .alert.danger {
+      border-left-color: var(--danger);
+      background: #3a1313;
+      color: #fee2e2;
+    }
+
+    .grid {
+      display: grid;
+      gap: 10px;
+    }
+
+    .grid.two {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .command {
+      border: 1px solid var(--line);
+      background: var(--panel-soft);
+      border-radius: 12px;
+      padding: 10px;
+      display: grid;
+      gap: 8px;
+    }
+
+    .command-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+
+    pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: var(--mono);
+      font-size: 0.86rem;
+      background: #0a1224;
+      border: 1px solid #25324b;
+      border-radius: 10px;
+      padding: 10px;
+      color: #dbeafe;
+    }
+
+    code.inline {
+      font-family: var(--mono);
+      font-size: 0.85em;
+      background: #0a1224;
+      border: 1px solid #24324c;
+      border-radius: 6px;
+      padding: 2px 6px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+
+    th,
+    td {
+      text-align: left;
+      padding: 8px;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }
+
+    th {
+      color: #bfdbfe;
+      font-weight: 600;
+      font-size: 0.84rem;
+      letter-spacing: 0.2px;
+      text-transform: uppercase;
+    }
+
+    .tag {
+      display: inline-block;
+      font-size: 0.75rem;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #102c1e;
+      color: #bbf7d0;
+      border: 1px solid #1c5f3a;
+    }
+
+    .results {
+      display: none;
+      border: 1px dashed var(--line);
+      border-radius: 10px;
+      padding: 10px;
+      background: #0d162b;
+      font-size: 0.9rem;
+    }
+
+    .results.active {
+      display: block;
+    }
+
+    .results ul {
+      margin: 8px 0 0;
+      padding-left: 20px;
+      display: grid;
+      gap: 6px;
+    }
+
+    .hidden-by-search {
+      display: none !important;
+    }
+
+    .footer {
+      color: var(--muted);
+      font-size: 0.82rem;
+      text-align: center;
+      padding: 8px 0 26px;
+    }
+
+    @media (max-width: 980px) {
+      .layout {
+        grid-template-columns: 1fr;
+      }
+
+      .toc {
+        position: static;
+      }
+
+      .grid.two {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <h1 class="title">stagehand-quote Documentation</h1>
+      <p class="subtitle">Single-file browser guide for setup, CLI usage, parameters, environment variables, troubleshooting, and glossary.</p>
+      <div class="search-row">
+        <input id="docSearch" class="search-input" type="search" placeholder="Search commands, flags, env vars, glossary terms... (Press / to focus)">
+        <button id="clearSearch" class="button" type="button">Clear</button>
+        <span id="searchCount" class="muted">Ready</span>
+      </div>
+      <div id="searchResults" class="results" aria-live="polite"></div>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="toc">
+      <h2>Contents</h2>
+      <ul>
+        <li><a href="#quickstart">Quick Start</a></li>
+        <li><a href="#commands">CLI Commands</a></li>
+        <li><a href="#flags">CLI Flags and Parameters</a></li>
+        <li><a href="#interactive">Interactive Mode</a></li>
+        <li><a href="#env">Environment Variables</a></li>
+        <li><a href="#artifacts">Artifacts</a></li>
+        <li><a href="#troubleshooting">Troubleshooting</a></li>
+        <li><a href="#glossary">Glossary</a></li>
+      </ul>
+    </aside>
+
+    <main class="content">
+      <section id="quickstart" class="card" data-doc-item data-title="Quick Start" data-keywords="install setup start build dotenv api key">
+        <h2>Quick Start</h2>
+        <div class="grid two">
+          <article class="command" data-doc-item data-title="Install dependencies" data-keywords="npm install">
+            <div class="command-head">
+              <span>Install dependencies</span>
+              <button class="button primary copy-btn" type="button" data-copy-target="cmd-install">Copy</button>
+            </div>
+            <pre id="cmd-install">npm install</pre>
+          </article>
+
+          <article class="command" data-doc-item data-title="Run default quote" data-keywords="default quote">
+            <div class="command-head">
+              <span>Run default quote</span>
+              <button class="button primary copy-btn" type="button" data-copy-target="cmd-default">Copy</button>
+            </div>
+            <pre id="cmd-default">npm start -- --default</pre>
+          </article>
+        </div>
+
+        <h3>Create a local env file</h3>
+        <div class="grid two">
+          <article class="command" data-doc-item data-title="Copy env file PowerShell" data-keywords="env powershell copy item">
+            <div class="command-head">
+              <span>Windows PowerShell</span>
+              <button class="button primary copy-btn" type="button" data-copy-target="cmd-env-ps">Copy</button>
+            </div>
+            <pre id="cmd-env-ps">Copy-Item .env.example .env
+$env:NANO_GPT_API_KEY="your-api-key"
+npm start</pre>
+          </article>
+
+          <article class="command" data-doc-item data-title="Copy env file bash" data-keywords="env bash cp export">
+            <div class="command-head">
+              <span>macOS/Linux Bash</span>
+              <button class="button primary copy-btn" type="button" data-copy-target="cmd-env-bash">Copy</button>
+            </div>
+            <pre id="cmd-env-bash">cp .env.example .env
+export NANO_GPT_API_KEY="your-api-key"
+npm start</pre>
+          </article>
+        </div>
+      </section>
+
+      <section id="commands" class="card" data-doc-item data-title="CLI Commands" data-keywords="commands examples model query mode help">
+        <h2>CLI Commands <span class="tag">Copy with one click</span></h2>
+
+        <div class="grid">
+          <article class="command" data-doc-item data-title="Natural language quote" data-keywords="query natural language">
+            <div class="command-head">
+              <span>Natural language request</span>
+              <button class="button primary copy-btn" type="button" data-copy-target="cmd-query">Copy</button>
+            </div>
+            <pre id="cmd-query">npm start -- --query "2500 door hanger 4.25 x 11 14pt gloss 4/4"</pre>
+          </article>
+
+          <article class="command" data-doc-item data-title="Strict mode" data-keywords="strict mode">
+            <div class="command-head">
+              <span>Force strict mode</span>
+              <button class="button primary copy-btn" type="button" data-copy-target="cmd-strict">Copy</button>
+            </div>
+            <pre id="cmd-strict">npm start -- --query "postcards 2500 4x6 both sides gloss" --mode strict</pre>
+          </article>
+
+          <article class="command" data-doc-item data-title="Permissive mode" data-keywords="permissive mode">
+            <div class="command-head">
+              <span>Force permissive mode</span>
+              <button class="button primary copy-btn" type="button" data-copy-target="cmd-permissive">Copy</button>
+            </div>
+            <pre id="cmd-permissive">npm start -- --query "brochure 1000 tri-fold 8.5x11" --mode permissive</pre>
+          </article>
+
+          <article class="command" data-doc-item data-title="Model override stable form" data-keywords="model override stable npm separator">
+            <div class="command-head">
+              <span>Override model (stable format)</span>
+              <button class="button primary copy-btn" type="button" data-copy-target="cmd-model-stable">Copy</button>
+            </div>
+            <pre id="cmd-model-stable">npm start -- --default --model moonshotai/kimi-k2-instruct-0711</pre>
+          </article>
+
+          <article class="command" data-doc-item data-title="Model override shorthand" data-keywords="model override shorthand npm warning">
+            <div class="command-head">
+              <span>Override model (npm shorthand)</span>
+              <button class="button primary copy-btn" type="button" data-copy-target="cmd-model-short">Copy</button>
+            </div>
+            <pre id="cmd-model-short">npm start --model minimax/minimax-m2.1 -- --default</pre>
+          </article>
+
+          <article class="command" data-doc-item data-title="Help command" data-keywords="help options">
+            <div class="command-head">
+              <span>Show CLI help</span>
+              <button class="button primary copy-btn" type="button" data-copy-target="cmd-help">Copy</button>
+            </div>
+            <pre id="cmd-help">npm start -- --help</pre>
+          </article>
+
+          <article class="command" data-doc-item data-title="Build and dev" data-keywords="build dev ts-node">
+            <div class="command-head">
+              <span>Build and dev runs</span>
+              <button class="button primary copy-btn" type="button" data-copy-target="cmd-build-dev">Copy</button>
+            </div>
+            <pre id="cmd-build-dev">npm run build
+npm run dev</pre>
+          </article>
+        </div>
+
+        <div class="alert">
+          Use <code class="inline">npm start -- --...</code> as the preferred format. npm shorthand forms may print warnings depending on npm version.
+        </div>
+      </section>
+
+      <section id="flags" class="card" data-doc-item data-title="CLI Flags" data-keywords="flags parameters options default query model strict permissive">
+        <h2>CLI Flags and Parameters</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Flag</th>
+              <th>Type</th>
+              <th>Description</th>
+              <th>Example</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr data-doc-item data-title="default flag" data-keywords="--default">
+              <td><code class="inline">--default</code></td>
+              <td>Boolean</td>
+              <td>Run a non-interactive default quote request.</td>
+              <td><code class="inline">npm start -- --default</code></td>
+            </tr>
+            <tr data-doc-item data-title="query flag" data-keywords="--query text">
+              <td><code class="inline">--query &lt;text&gt;</code></td>
+              <td>String</td>
+              <td>Run from a natural-language prompt.</td>
+              <td><code class="inline">--query "postcards 2500 4x6"</code></td>
+            </tr>
+            <tr data-doc-item data-title="mode flag" data-keywords="--mode strict permissive">
+              <td><code class="inline">--mode strict|permissive</code></td>
+              <td>Enum</td>
+              <td>Controls config-match behavior.</td>
+              <td><code class="inline">--mode strict</code></td>
+            </tr>
+            <tr data-doc-item data-title="strict shortcut" data-keywords="--strict">
+              <td><code class="inline">--strict</code></td>
+              <td>Boolean</td>
+              <td>Shortcut for <code class="inline">--mode strict</code>.</td>
+              <td><code class="inline">npm start -- --query "..." --strict</code></td>
+            </tr>
+            <tr data-doc-item data-title="permissive shortcut" data-keywords="--permissive">
+              <td><code class="inline">--permissive</code></td>
+              <td>Boolean</td>
+              <td>Shortcut for <code class="inline">--mode permissive</code>.</td>
+              <td><code class="inline">npm start -- --query "..." --permissive</code></td>
+            </tr>
+            <tr data-doc-item data-title="model override flag" data-keywords="--model model id">
+              <td><code class="inline">--model &lt;model-id&gt;</code></td>
+              <td>String</td>
+              <td>Override both runtime model and JSON fallback model for that run.</td>
+              <td><code class="inline">--model openai/moonshotai/kimi-k2-instruct-0711</code></td>
+            </tr>
+            <tr data-doc-item data-title="help flag" data-keywords="--help -h">
+              <td><code class="inline">--help</code>, <code class="inline">-h</code></td>
+              <td>Boolean</td>
+              <td>Show command help and exit.</td>
+              <td><code class="inline">npm start -- --help</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="interactive" class="card" data-doc-item data-title="Interactive Mode" data-keywords="interactive prompts union options discovery vendors">
+        <h2>Interactive Mode Flow</h2>
+        <ol>
+          <li>Choose product family (Business Cards, Postcards, Brochures, Flyers, Door Hanger, Calendar).</li>
+          <li>Choose match mode (<code class="inline">strict</code> or <code class="inline">permissive</code>).</li>
+          <li>Program discovers live configurator options from selected vendors.</li>
+          <li>Program builds a <strong>union</strong> schema of available options.</li>
+          <li>You pick option values from the discovered option list.</li>
+          <li>Quote run executes with AI routing + AI option actions using your selected values.</li>
+        </ol>
+
+        <div class="alert">
+          Union mode means you may see options that only some vendors support. Vendor coverage appears beside each prompt in interactive mode.
+        </div>
+      </section>
+
+      <section id="env" class="card" data-doc-item data-title="Environment Variables" data-keywords="env vars api key timeout retries model headless verbose logs">
+        <h2>Environment Variables</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Variable</th>
+              <th>Default</th>
+              <th>Purpose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code class="inline">NANO_GPT_API_KEY</code></td><td><em>required</em></td><td>API key for Nano-GPT (or fallback to <code class="inline">OPENAI_API_KEY</code>).</td></tr>
+            <tr><td><code class="inline">NANO_GPT_BASE_URL</code></td><td><code class="inline">https://nano-gpt.com/api/v1</code></td><td>Base URL for OpenAI-compatible endpoint.</td></tr>
+            <tr><td><code class="inline">STAGEHAND_MODEL</code></td><td><code class="inline">openai/moonshotai/kimi-k2-instruct-0711</code></td><td>Main model used for Stagehand actions/extractions.</td></tr>
+            <tr><td><code class="inline">STAGEHAND_JSON_FALLBACK_MODEL</code></td><td>same as model</td><td>Fallback model if Stagehand JSON output is invalid.</td></tr>
+            <tr><td><code class="inline">STAGEHAND_HEADLESS</code></td><td><code class="inline">0</code></td><td>Set <code class="inline">1</code> to run headless browser.</td></tr>
+            <tr><td><code class="inline">STAGEHAND_VERBOSE</code></td><td><code class="inline">0</code></td><td>Internal Stagehand verbosity level (0-2).</td></tr>
+            <tr><td><code class="inline">STAGEHAND_INTERNAL_LOGS</code></td><td><code class="inline">0</code></td><td>Set <code class="inline">1</code> to print internal logs.</td></tr>
+            <tr><td><code class="inline">ALLPROCOLOR_EMAIL</code></td><td>empty</td><td>Optional login recovery email.</td></tr>
+            <tr><td><code class="inline">ALLPROCOLOR_PASSWORD</code></td><td>empty</td><td>Optional login recovery password.</td></tr>
+            <tr><td><code class="inline">ALLPROCOLOR_AI_MODAL_DISMISS</code></td><td><code class="inline">0</code></td><td>Allow AI to try closing unknown modal overlays.</td></tr>
+            <tr><td><code class="inline">QUOTE_MAX_ATTEMPTS</code></td><td><code class="inline">2</code></td><td>Vendor retry attempts.</td></tr>
+            <tr><td><code class="inline">QUOTE_RETRY_DELAY_MS</code></td><td><code class="inline">2500</code></td><td>Delay between attempts.</td></tr>
+            <tr><td><code class="inline">QUOTE_STEP_TIMEOUT_MS</code></td><td><code class="inline">45000</code></td><td>Timeout per step/action.</td></tr>
+            <tr><td><code class="inline">QUOTE_MATCH_MODE</code></td><td><code class="inline">strict</code></td><td>Default match mode for runs.</td></tr>
+            <tr><td><code class="inline">QUOTE_PROGRESS_HEARTBEAT_MS</code></td><td><code class="inline">4000</code></td><td>Progress heartbeat interval.</td></tr>
+          </tbody>
+        </table>
+
+        <h3>Starter .env template</h3>
+        <article class="command" data-doc-item data-title="Env template" data-keywords=".env template">
+          <div class="command-head">
+            <span>Copy template</span>
+            <button class="button primary copy-btn" type="button" data-copy-target="cmd-env-template">Copy</button>
+          </div>
+          <pre id="cmd-env-template">NANO_GPT_API_KEY=
+NANO_GPT_BASE_URL=https://nano-gpt.com/api/v1
+STAGEHAND_MODEL=openai/moonshotai/kimi-k2-instruct-0711
+STAGEHAND_JSON_FALLBACK_MODEL=openai/moonshotai/kimi-k2-instruct-0711
+STAGEHAND_HEADLESS=0
+STAGEHAND_VERBOSE=0
+STAGEHAND_INTERNAL_LOGS=0
+ALLPROCOLOR_AI_MODAL_DISMISS=0
+QUOTE_MAX_ATTEMPTS=2
+QUOTE_RETRY_DELAY_MS=2500
+QUOTE_STEP_TIMEOUT_MS=45000
+QUOTE_MATCH_MODE=strict
+QUOTE_PROGRESS_HEARTBEAT_MS=4000</pre>
+        </article>
+      </section>
+
+      <section id="artifacts" class="card" data-doc-item data-title="Artifacts" data-keywords="artifacts run id report raw result screenshots">
+        <h2>Artifacts and Output Files</h2>
+        <p>Each run writes files under <code class="inline">artifacts/&lt;run-id&gt;/</code>.</p>
+        <ul>
+          <li><code class="inline">request.json</code> - fully normalized request payload.</li>
+          <li><code class="inline">report.json</code> - final summarized run report.</li>
+          <li><code class="inline">allprocolor/raw.json</code> - extracted raw page signals.</li>
+          <li><code class="inline">allprocolor/result.json</code> - vendor-level result record.</li>
+          <li><code class="inline">allprocolor/attempt-*.png</code> - screenshots if captured.</li>
+        </ul>
+      </section>
+
+      <section id="troubleshooting" class="card" data-doc-item data-title="Troubleshooting" data-keywords="invalid json npm warning slow run strict mode mismatch">
+        <h2>Troubleshooting</h2>
+
+        <h3>npm warns about unknown <code class="inline">--model</code> or <code class="inline">--default</code></h3>
+        <p>Use the stable separator format:</p>
+        <article class="command">
+          <div class="command-head">
+            <span>Stable npm argument format</span>
+            <button class="button primary copy-btn" type="button" data-copy-target="cmd-stable-format">Copy</button>
+          </div>
+          <pre id="cmd-stable-format">npm start -- --default --model moonshotai/kimi-k2-instruct-0711</pre>
+        </article>
+
+        <h3>Run is successful but slower than expected</h3>
+        <ul>
+          <li><strong>Strict mode</strong> can take longer because it keeps correcting option mismatches before success.</li>
+          <li>More requested fields (finish, sides, turnaround constraints) generally increase action loops.</li>
+          <li>AI route verification and safe waiting logic trade speed for fewer wrong-product outcomes.</li>
+        </ul>
+
+        <h3>Model-specific JSON failures</h3>
+        <p>If a model returns invalid JSON during Stagehand act/extract, fallback model is used automatically when configured.</p>
+
+        <div class="alert danger">
+          If a run repeatedly lands on the wrong product family, switch to strict mode and provide a clearer product phrase in your query.
+        </div>
+      </section>
+
+      <section id="glossary" class="card" data-doc-item data-title="Glossary" data-keywords="glossary definitions terms">
+        <h2>Glossary</h2>
+        <div class="grid">
+          <article class="command" data-doc-item data-title="Run" data-keywords="run execution">
+            <div class="command-head"><strong>Run</strong><span class="muted">One quote execution session</span></div>
+            <p class="muted">A single invocation of the program from start to completion.</p>
+          </article>
+          <article class="command" data-doc-item data-title="Run ID" data-keywords="run id artifacts folder">
+            <div class="command-head"><strong>Run ID</strong><span class="muted">Unique run folder key</span></div>
+            <p class="muted">Identifier used to locate artifacts in <code class="inline">artifacts/&lt;run-id&gt;</code>.</p>
+          </article>
+          <article class="command" data-doc-item data-title="Strict mode" data-keywords="strict mismatch fail">
+            <div class="command-head"><strong>Strict mode</strong><span class="muted">Exact match required</span></div>
+            <p class="muted">Run fails if requested options are not matched (even when a numeric price is visible).</p>
+          </article>
+          <article class="command" data-doc-item data-title="Permissive mode" data-keywords="permissive substitution closest">
+            <div class="command-head"><strong>Permissive mode</strong><span class="muted">Closest option accepted</span></div>
+            <p class="muted">Allows success with closest available substitutions and mismatch notes.</p>
+          </article>
+          <article class="command" data-doc-item data-title="Union option discovery" data-keywords="union options discovery interactive">
+            <div class="command-head"><strong>Union option discovery</strong><span class="muted">Cross-vendor option merge</span></div>
+            <p class="muted">Builds a combined option list from live vendor configurators for guided prompts.</p>
+          </article>
+          <article class="command" data-doc-item data-title="Vendor product URL" data-keywords="vendor specific url cache reuse">
+            <div class="command-head"><strong>Vendor-specific product URL</strong><span class="muted">Per-vendor route reuse</span></div>
+            <p class="muted">Stored route for each vendor to avoid unnecessary rerouting during quote execution.</p>
+          </article>
+          <article class="command" data-doc-item data-title="Configurator surface" data-keywords="configurator surface product page">
+            <div class="command-head"><strong>Configurator surface</strong><span class="muted">Target product options page</span></div>
+            <p class="muted">The page where product options, pricing, and turnaround are configured/extracted.</p>
+          </article>
+          <article class="command" data-doc-item data-title="Fallback model" data-keywords="json fallback model invalid json">
+            <div class="command-head"><strong>JSON fallback model</strong><span class="muted">Recovery model</span></div>
+            <p class="muted">Optional model used when the primary model returns invalid JSON for Stagehand calls.</p>
+          </article>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="footer">Tip: Press <code class="inline">/</code> to focus search. This file is self-contained and can be opened directly in a browser.</div>
+
+  <script>
+    (function () {
+      const searchInput = document.getElementById("docSearch");
+      const clearButton = document.getElementById("clearSearch");
+      const countLabel = document.getElementById("searchCount");
+      const resultsBox = document.getElementById("searchResults");
+      const items = Array.from(document.querySelectorAll("[data-doc-item]"));
+
+      const normalize = (value) =>
+        (value || "")
+          .toLowerCase()
+          .replace(/[^a-z0-9\s_-]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+
+      const tokenize = (value) => normalize(value).split(" ").filter(Boolean);
+
+      const syn = {
+        cli: ["command", "flag", "option"],
+        strict: ["exact", "mismatch"],
+        permissive: ["closest", "substitution"],
+        artifact: ["report", "raw", "result", "screenshot"],
+        model: ["llm", "stagehand_model", "fallback"],
+        env: ["environment", "variable", "dotenv"]
+      };
+
+      const expandTokens = (tokens) => {
+        const expanded = new Set(tokens);
+        for (const token of tokens) {
+          const mapped = syn[token];
+          if (mapped) {
+            mapped.forEach((term) => expanded.add(term));
+          }
+          if (token.endsWith("s") && token.length > 3) {
+            expanded.add(token.slice(0, -1));
+          }
+        }
+        return Array.from(expanded);
+      };
+
+      const searchable = items.map((item, idx) => {
+        const title = item.getAttribute("data-title") || "";
+        const keywords = item.getAttribute("data-keywords") || "";
+        const text = normalize(title + " " + keywords + " " + item.textContent);
+        item.setAttribute("data-item-id", "doc-item-" + idx);
+        return { id: "doc-item-" + idx, item, title, text };
+      });
+
+      function scoreEntry(entry, terms) {
+        let score = 0;
+        for (const term of terms) {
+          if (!term) continue;
+          if (entry.title && normalize(entry.title).includes(term)) {
+            score += 8;
+            continue;
+          }
+          if (entry.text.includes(term)) {
+            score += 3;
+            continue;
+          }
+          if (entry.text.split(" ").some((word) => word.startsWith(term))) {
+            score += 1;
+          }
+        }
+        return score;
+      }
+
+      function search() {
+        const raw = searchInput.value || "";
+        const baseTokens = tokenize(raw);
+
+        if (baseTokens.length === 0) {
+          searchable.forEach((entry) => entry.item.classList.remove("hidden-by-search"));
+          countLabel.textContent = "Ready";
+          resultsBox.classList.remove("active");
+          resultsBox.innerHTML = "";
+          return;
+        }
+
+        const terms = expandTokens(baseTokens);
+        const scored = searchable
+          .map((entry) => ({ entry, score: scoreEntry(entry, terms) }))
+          .filter((row) => row.score > 0)
+          .sort((a, b) => b.score - a.score);
+
+        const visibleIds = new Set(scored.map((row) => row.entry.id));
+        searchable.forEach((entry) => {
+          entry.item.classList.toggle("hidden-by-search", !visibleIds.has(entry.id));
+        });
+
+        countLabel.textContent = scored.length + " match" + (scored.length === 1 ? "" : "es");
+
+        const top = scored.slice(0, 12);
+        if (top.length === 0) {
+          resultsBox.classList.add("active");
+          resultsBox.innerHTML = "<strong>No matches.</strong> Try different words (example: strict, model, artifact, env).";
+          return;
+        }
+
+        const list = top
+          .map(({ entry }) => {
+            const nearestSection = entry.item.closest("section[id]");
+            const sectionId = nearestSection ? nearestSection.id : "";
+            const targetId = sectionId || entry.item.id || "";
+            const label = entry.title || (entry.item.querySelector("h2, h3, strong")?.textContent || "Result").trim();
+            return `<li><a href="#${targetId}">${label}</a></li>`;
+          })
+          .join("");
+
+        resultsBox.classList.add("active");
+        resultsBox.innerHTML = `<strong>Top results</strong><ul>${list}</ul>`;
+      }
+
+      clearButton.addEventListener("click", () => {
+        searchInput.value = "";
+        search();
+        searchInput.focus();
+      });
+
+      searchInput.addEventListener("input", search);
+
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "/" && document.activeElement !== searchInput) {
+          event.preventDefault();
+          searchInput.focus();
+        }
+      });
+
+      async function copyText(value) {
+        try {
+          if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(value);
+            return true;
+          }
+        } catch (_) {}
+
+        const ta = document.createElement("textarea");
+        ta.value = value;
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand("copy");
+        ta.remove();
+        return ok;
+      }
+
+      Array.from(document.querySelectorAll(".copy-btn")).forEach((button) => {
+        button.addEventListener("click", async () => {
+          const targetId = button.getAttribute("data-copy-target");
+          if (!targetId) return;
+          const block = document.getElementById(targetId);
+          if (!block) return;
+          const text = block.textContent.trim();
+          const ok = await copyText(text);
+          const original = button.textContent;
+          button.textContent = ok ? "Copied" : "Copy failed";
+          setTimeout(() => {
+            button.textContent = original;
+          }, 1200);
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

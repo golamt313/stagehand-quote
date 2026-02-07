@@ -83,7 +83,20 @@ function resolveMatchModeOverride(options: CliOptions): QuoteMatchMode | undefin
     return options.matchMode;
   }
 
-  return normalizeMatchMode(process.env.npm_config_mode);
+  const npmConfigMode = normalizeMatchMode(process.env.npm_config_mode);
+  if (npmConfigMode) {
+    return npmConfigMode;
+  }
+
+  if (readNpmBooleanConfig("npm_config_strict")) {
+    return "strict";
+  }
+
+  if (readNpmBooleanConfig("npm_config_permissive")) {
+    return "permissive";
+  }
+
+  return undefined;
 }
 
 function resolveModelOverride(options: CliOptions): string | undefined {
@@ -109,8 +122,15 @@ function looksLikeModelId(value: string): boolean {
 }
 
 function parseCliOptions(args: string[]): CliOptions {
+  const npmQueryFlag = readNpmBooleanConfig("npm_config_query");
+  const npmModelFlag = readNpmBooleanConfig("npm_config_model");
+  const npmModeFlag = readNpmBooleanConfig("npm_config_mode");
+  const npmStrictFlag = readNpmBooleanConfig("npm_config_strict");
+  const npmPermissiveFlag = readNpmBooleanConfig("npm_config_permissive");
+
   const options: CliOptions = {
     defaultQuote: readNpmBooleanConfig("npm_config_default"),
+    matchMode: npmStrictFlag ? "strict" : npmPermissiveFlag ? "permissive" : undefined,
     help: false
   };
 
@@ -174,7 +194,7 @@ function parseCliOptions(args: string[]): CliOptions {
       continue;
     }
 
-    if (!arg.startsWith("-") && !options.matchMode && process.env.npm_config_mode === "true") {
+    if (!arg.startsWith("-") && !options.matchMode && npmModeFlag) {
       const positionalMode = normalizeMatchMode(arg);
       if (positionalMode) {
         options.matchMode = positionalMode;
@@ -187,10 +207,15 @@ function parseCliOptions(args: string[]): CliOptions {
       continue;
     }
 
+    if (!arg.startsWith("-") && !options.query && npmQueryFlag) {
+      options.query = arg;
+      continue;
+    }
+
     if (
       !arg.startsWith("-") &&
       !options.model &&
-      (looksLikeModelId(arg) || process.env.npm_config_model === "true")
+      (looksLikeModelId(arg) || npmModelFlag)
     ) {
       options.model = arg;
       continue;

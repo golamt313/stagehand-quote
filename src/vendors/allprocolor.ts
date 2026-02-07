@@ -39,6 +39,9 @@ interface QuoteProgressState {
   turnaroundText: string | null;
   selectedConfiguration: string | null;
   additionalChargesText: string | null;
+  matchesRequestedConfig: boolean | null;
+  configMatchReason: string | null;
+  configNextAction: string | null;
   nextAction: string | null;
   reasoning: string;
 }
@@ -74,6 +77,8 @@ interface AiRoutingVerification {
   confidence: number;
   reason: string;
 }
+
+type ProgressContextMode = "compact" | "expanded";
 
 interface ProgressReporter {
   loading(percent: number, message: string): void;
@@ -960,7 +965,7 @@ async function navigateToConfiguratorWithAiRouting(
   const targetCandidate = await resolveProductUrlWithAiStrict(session, request, intent, stepTimeoutMs, notes);
 
   await withTimeout(session.page.goto(targetCandidate.url), stepTimeoutMs, "Open AI-routed product URL");
-  await sleep(700);
+  await waitForNavigationSettled(session, Math.min(stepTimeoutMs, 3000));
   await maybeResolveCategoryIntoChildProductWithAiStrict(session, intent, stepTimeoutMs, notes);
 
   const dismissed = await dismissKnownAllProOverlays(session).catch(() => []);
@@ -983,6 +988,17 @@ async function resolveProductUrlWithAiStrict(
   stepTimeoutMs: number,
   notes: string[]
 ): Promise<ProductCandidate> {
+  const vendorResolvedUrl = request.vendorProductUrls?.allprocolor;
+  if (vendorResolvedUrl && /^https?:\/\//i.test(vendorResolvedUrl)) {
+    notes.push(`Using vendor-specific product URL provided in request: ${vendorResolvedUrl}`);
+    return {
+      label: "Vendor-specific Request URL",
+      url: vendorResolvedUrl,
+      source: "search",
+      pageKind: "configurator"
+    };
+  }
+
   if (request.productUrl && /^https?:\/\//i.test(request.productUrl)) {
     notes.push(`Using explicit product URL provided in request: ${request.productUrl}`);
     return {
@@ -1039,7 +1055,7 @@ async function collectAiRoutingCandidates(
     await withTimeout(session.page.goto(searchUrl), stepTimeoutMs, `Search product URL (${searchQuery})`).catch(
       () => undefined
     );
-    await sleep(400);
+    await waitForNavigationSettled(session, Math.min(stepTimeoutMs, 2200));
     const searchCandidates = await collectSearchProductCandidates(session).catch(() => []);
     candidates.push(...searchCandidates);
   }
@@ -1290,7 +1306,7 @@ async function maybeResolveCategoryIntoChildProductWithAiStrict(
     const verification = await verifyRoutedProductCandidateWithAi(intent, selected.candidate);
     if (verification.matches && verification.confidence >= 0.6) {
       await withTimeout(session.page.goto(selected.candidate.url), stepTimeoutMs, "Open AI-routed child product URL");
-      await sleep(500);
+      await waitForNavigationSettled(session, Math.min(stepTimeoutMs, 2800));
       notes.push(
         `AI routing resolved category page to child product: ${selected.candidate.label} -> ${selected.candidate.url}`
       );
@@ -2247,13 +2263,39 @@ async function configureAndExtractQuote(
   onProgress?: (step: number, total: number, message: string) => void
 ): Promise<ExtractedQuote> {
   let lastExtracted: ExtractedQuote | undefined;
-  const totalSteps = 12;
+  const minSteps = 6;
+  const maxSteps = 12;
+  let plannedSteps = minSteps;
+  let step = 1;
+  let previousStateFingerprint = "";
+  let stallCount = 0;
+  let bestProgressScore = -1;
   const strictMode = getQuoteMatchMode(request) === "strict";
 
-  for (let step = 1; step <= totalSteps; step += 1) {
-    onProgress?.(step, totalSteps, "Analyzing current configurator state");
+  while (step <= plannedSteps) {
+    onProgress?.(step, plannedSteps, "Analyzing current configurator state");
     await dismissLoginPromptIfPresent(session, stepTimeoutMs, notes);
-    const state = await analyzeQuoteProgress(session, intent, request);
+    const state = await analyzeQuoteProgress(
+      session,
+      intent,
+      request,
+      stallCount > 0 || step > minSteps ? "expanded" : "compact"
+    );
+    const stateFingerprint = buildQuoteProgressFingerprint(state);
+    if (stateFingerprint === previousStateFingerprint) {
+      stallCount += 1;
+    } else {
+      stallCount = 0;
+    }
+    previousStateFingerprint = stateFingerprint;
+
+    const progressScore = scoreQuoteProgressState(state);
+    if (progressScore > bestProgressScore) {
+      bestProgressScore = progressScore;
+      if (plannedSteps < maxSteps && step >= plannedSteps) {
+        plannedSteps = Math.min(maxSteps, plannedSteps + 2);
+      }
+    }
 
     if (!state.onTargetProduct) {
       notes.push(`Step ${step}: detected non-target context (${state.detectedProduct}); recovering.`);
@@ -2272,9 +2314,17 @@ async function configureAndExtractQuote(
       ).catch((error) => {
         notes.push(`Recovery step ${step} failed: ${asErrorMessage(error)}`);
       });
-      onProgress?.(step, totalSteps, "Recovering back to target product");
+      onProgress?.(step, plannedSteps, "Recovering back to target product");
 
       await recoverFromLoginIfNeeded(session, intent, credentials, stepTimeoutMs, notes);
+      await waitForConfiguratorUpdate(session, Math.min(stepTimeoutMs, 3500));
+
+      if (step >= minSteps && stallCount >= 2) {
+        notes.push(`Stopping early after ${step} steps due to repeated non-improving recovery attempts.`);
+        break;
+      }
+
+      step += 1;
       continue;
     }
 
@@ -2289,7 +2339,10 @@ async function configureAndExtractQuote(
         pageSignals: state.reasoning
       };
 
-      const configMatch = await assessRequestedConfigMatch(session, request, stateExtracted).catch(() => undefined);
+      const inlineConfigMatch = mapProgressStateToConfigMatch(state);
+      const configMatch =
+        inlineConfigMatch ??
+        (await assessRequestedConfigMatch(session, request, stateExtracted).catch(() => undefined));
       if (configMatch?.matchesRequestedConfig) {
         notes.push("Detected price for requested configuration.");
         return stateExtracted;
@@ -2309,8 +2362,16 @@ async function configureAndExtractQuote(
         ).catch((error) => {
           notes.push(`Adjust requested config step ${step} failed: ${asErrorMessage(error)}`);
         });
+        await waitForConfiguratorUpdate(session, Math.min(stepTimeoutMs, 3500));
       }
-      onProgress?.(step, totalSteps, "Adjusting options toward requested configuration");
+      onProgress?.(step, plannedSteps, "Adjusting options toward requested configuration");
+
+      if (step >= minSteps && stallCount >= 2) {
+        notes.push(`Stopping early after ${step} steps due to repeated non-improving configuration adjustments.`);
+        break;
+      }
+
+      step += 1;
 
       continue;
     }
@@ -2329,7 +2390,7 @@ async function configureAndExtractQuote(
       notes.push(`Configure progress step ${step} failed: ${asErrorMessage(error)}`);
       return undefined;
     });
-    onProgress?.(step, totalSteps, "Applying next configurator action");
+    onProgress?.(step, plannedSteps, "Applying next configurator action");
 
     if (actResult && readActSuccess(actResult) === false) {
       notes.push(`Configure progress step ${step} did not execute a browser action.`);
@@ -2337,11 +2398,11 @@ async function configureAndExtractQuote(
 
     await recoverFromLoginIfNeeded(session, intent, credentials, stepTimeoutMs, notes);
     await dismissLoginPromptIfPresent(session, stepTimeoutMs, notes);
-    await sleep(1200);
+    await waitForConfiguratorUpdate(session, Math.min(stepTimeoutMs, 4000));
 
     const extracted = await extractQuoteWithRetries(session, request, stepTimeoutMs, notes);
     lastExtracted = extracted;
-    onProgress?.(step, totalSteps, "Extracting pricing and shipping summary");
+    onProgress?.(step, plannedSteps, "Extracting pricing and shipping summary");
     if (hasPricingSignal(extracted)) {
       const configMatch = await assessRequestedConfigMatch(session, request, extracted).catch(() => undefined);
       if (configMatch?.matchesRequestedConfig) {
@@ -2363,8 +2424,16 @@ async function configureAndExtractQuote(
         ).catch((error) => {
           notes.push(`Adjust extracted config step ${step} failed: ${asErrorMessage(error)}`);
         });
+        await waitForConfiguratorUpdate(session, Math.min(stepTimeoutMs, 3500));
       }
     }
+
+    if (step >= minSteps && stallCount >= 2) {
+      notes.push(`Stopping early after ${step} steps due to repeated non-improving configurator states.`);
+      break;
+    }
+
+    step += 1;
   }
 
   return lastExtracted ?? {};
@@ -2454,14 +2523,142 @@ function getQuoteMatchMode(request: QuoteRequest): QuoteMatchMode {
   return request.matchMode === "permissive" ? "permissive" : "strict";
 }
 
+function buildQuoteProgressFingerprint(state: QuoteProgressState): string {
+  return [
+    state.onTargetProduct,
+    state.detectedProduct,
+    state.hasNumericPrice,
+    state.priceText,
+    state.shippingText,
+    state.turnaroundText,
+    state.selectedConfiguration,
+    state.additionalChargesText,
+    state.nextAction,
+    state.matchesRequestedConfig,
+    state.configMatchReason,
+    state.configNextAction
+  ]
+    .map((item) => (item ?? "").toString().toLowerCase().trim())
+    .join("|");
+}
+
+function scoreQuoteProgressState(state: QuoteProgressState): number {
+  let score = 0;
+  if (state.onTargetProduct) {
+    score += 40;
+  }
+  if (state.hasNumericPrice && hasNumericPriceText(state.priceText)) {
+    score += 35;
+  }
+  if (state.selectedConfiguration && state.selectedConfiguration.trim().length > 0) {
+    score += 10;
+  }
+  if (state.turnaroundText && state.turnaroundText.trim().length > 0) {
+    score += 8;
+  }
+  if (state.shippingText && state.shippingText.trim().length > 0) {
+    score += 4;
+  }
+  if (state.matchesRequestedConfig === true) {
+    score += 20;
+  }
+  return score;
+}
+
+function mapProgressStateToConfigMatch(state: QuoteProgressState): RequestedConfigMatch | undefined {
+  if (state.matchesRequestedConfig === null) {
+    return undefined;
+  }
+
+  return {
+    matchesRequestedConfig: state.matchesRequestedConfig,
+    reason: state.configMatchReason ?? "",
+    nextAction: state.configNextAction ?? null
+  };
+}
+
+async function waitForConfiguratorUpdate(session: StagehandSession, timeoutMs: number): Promise<void> {
+  const safeTimeout = Math.max(600, Math.min(timeoutMs, 5000));
+  const readState = async (): Promise<{ key: string; loadingVisible: boolean }> => {
+    return session.page.evaluate(() => {
+      const read = (selector: string): string =>
+        (document.querySelector(selector)?.textContent ?? "").replace(/\s+/g, " ").trim();
+      const loading = document.querySelector("#loading");
+      const loadingVisible = (() => {
+        if (!(loading instanceof HTMLElement)) {
+          return false;
+        }
+        const style = window.getComputedStyle(loading);
+        return style.display !== "none" && style.visibility !== "hidden";
+      })();
+
+      return {
+        key: [
+          read("#printPrice"),
+          read("#totalPrintPrice"),
+          read("#totalPriceDisplay"),
+          read("#shipdate"),
+          read("#turnaround_name_html"),
+          read("#showError")
+        ].join("|"),
+        loadingVisible
+      };
+    });
+  };
+
+  const initialState = await readState().catch(() => ({ key: "", loadingVisible: false }));
+  const startedAt = Date.now();
+
+  while (Date.now() - startedAt < safeTimeout) {
+    await sleep(220);
+    const currentState = await readState().catch(() => initialState);
+    if (!currentState.loadingVisible && currentState.key !== initialState.key) {
+      return;
+    }
+    if (!currentState.loadingVisible && Date.now() - startedAt >= 700) {
+      return;
+    }
+  }
+}
+
+async function waitForNavigationSettled(session: StagehandSession, timeoutMs: number): Promise<void> {
+  const safeTimeout = Math.max(500, Math.min(timeoutMs, 4000));
+  const startedAt = Date.now();
+
+  while (Date.now() - startedAt < safeTimeout) {
+    const settled = await session.page
+      .evaluate(() => {
+        const ready = document.readyState === "complete" || document.readyState === "interactive";
+        const hasConfiguratorSignals = Boolean(
+          document.querySelector(
+            "#Quantity, #ProductSizeId, #PaperStockId, #subCate, #productID, input.com_radio[name='turnaround'], #totalPriceDisplay"
+          )
+        );
+        const hasSearchResults = document.querySelectorAll(".allProductBlock ul.productSection li h3 a").length > 0;
+        const bodyLength = (document.body?.innerText ?? "").replace(/\s+/g, " ").trim().length;
+        return ready && (hasConfiguratorSignals || hasSearchResults || bodyLength > 1200);
+      })
+      .catch(() => false);
+
+    if (settled) {
+      return;
+    }
+
+    await sleep(180);
+  }
+}
+
 async function analyzeQuoteProgress(
   session: StagehandSession,
   intent: ProductIntent,
-  request: QuoteRequest
+  request: QuoteRequest,
+  contextMode: ProgressContextMode
 ): Promise<QuoteProgressState> {
   const pageUrl = session.page.url();
   const pageTitle = await session.page.title().catch(() => "");
-  const snapshot = await session.page.evaluate(() => {
+  const snapshot = await session.page.evaluate(({ mode }) => {
+    const normalize = (value: string): string => value.replace(/\s+/g, " ").trim();
+
     const selectSummary = Array.from(document.querySelectorAll("select"))
       .slice(0, 20)
       .map((select) => {
@@ -2478,12 +2675,36 @@ async function analyzeQuoteProgress(
         };
       });
 
+    const turnaroundSummary = Array.from(document.querySelectorAll("input.com_radio[name='turnaround']"))
+      .slice(0, 8)
+      .map((radio) => {
+        const element = radio as HTMLInputElement;
+        const rowText = normalize(element.closest("tr")?.textContent ?? element.value ?? "");
+        return {
+          checked: element.checked,
+          value: element.value || null,
+          label: rowText
+        };
+      });
+
+    const quoteSignals = {
+      printPrice: normalize((document.querySelector("#printPrice")?.textContent ?? "") || "") || null,
+      totalPrice: normalize((document.querySelector("#totalPrintPrice")?.textContent ?? "") || "") || null,
+      bannerTotalPrice: normalize((document.querySelector("#totalPriceDisplay")?.textContent ?? "") || "") || null,
+      shipping: normalize((document.querySelector("#div_ups")?.textContent ?? "") || "") || null,
+      shipDate: normalize((document.querySelector("#shipdate")?.textContent ?? "") || "") || null,
+      turnaroundName: normalize((document.querySelector("#turnaround_name_html")?.textContent ?? "") || "") || null,
+      error: normalize((document.querySelector("#showError")?.textContent ?? "") || "") || null
+    };
+
     const bodyText = (document.body?.innerText || "").replace(/\s+/g, " ").trim();
     return {
-      bodyText: bodyText.slice(0, 14000),
-      selectSummary
+      bodyText: bodyText.slice(0, mode === "expanded" ? 9000 : 4000),
+      selectSummary,
+      turnaroundSummary,
+      quoteSignals
     };
-  });
+  }, { mode: contextMode });
 
   return callNanoGptJsonSchema<QuoteProgressState>({
     prompt: [
@@ -2491,14 +2712,20 @@ async function analyzeQuoteProgress(
       `Target category: ${intent.categoryName}`,
       `Target product: ${intent.productName}`,
       `Requested options: ${formatRequestedOptionSummary(request)}.`,
+      `Context mode: ${contextMode}.`,
       `Current URL: ${pageUrl}`,
       `Current title: ${pageTitle}`,
       "Determine whether current page is the requested target product configurator.",
       "If not on target, set onTargetProduct=false and propose a single next action to get to target product page via site navigation.",
       "If on target, check whether a numeric price is visible. If price is missing, propose one next action to move toward a visible numeric price while staying on this product page.",
+      "If on target and numeric price is visible, also determine whether requested options are matched. If uncertain, use null for match fields.",
       "Never propose actions that use account/login/cart/custom quote/global search unless explicitly required.",
       "Select summary:",
       JSON.stringify(snapshot.selectSummary),
+      "Turnaround summary:",
+      JSON.stringify(snapshot.turnaroundSummary),
+      "Quote signals:",
+      JSON.stringify(snapshot.quoteSignals),
       "Visible page text:",
       snapshot.bodyText
     ].join("\n"),
@@ -2513,6 +2740,9 @@ async function analyzeQuoteProgress(
         turnaroundText: { type: ["string", "null"] },
         selectedConfiguration: { type: ["string", "null"] },
         additionalChargesText: { type: ["string", "null"] },
+        matchesRequestedConfig: { type: ["boolean", "null"] },
+        configMatchReason: { type: ["string", "null"] },
+        configNextAction: { type: ["string", "null"] },
         nextAction: { type: ["string", "null"] },
         reasoning: { type: "string" }
       },
@@ -2525,6 +2755,9 @@ async function analyzeQuoteProgress(
         "turnaroundText",
         "selectedConfiguration",
         "additionalChargesText",
+        "matchesRequestedConfig",
+        "configMatchReason",
+        "configNextAction",
         "nextAction",
         "reasoning"
       ],

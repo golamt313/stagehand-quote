@@ -90,6 +90,15 @@ export async function collectQuoteRequest(forcedMatchMode?: QuoteMatchMode): Pro
 
     const selectedOptionMap = await collectDiscoveredOptionInputs(rl, discovery.fields);
     const optionAssignments = applySelectedOptionsToRequest(selectedOptionMap);
+    const vendorProductUrls = discovery.vendorDiscoveries.reduce<Partial<Record<VendorId, string>>>(
+      (acc, item) => {
+        if (!item.errorMessage && item.pageUrl) {
+          acc[item.vendorId] = item.pageUrl;
+        }
+        return acc;
+      },
+      {}
+    );
     const discoveredProductUrl = discovery.vendorDiscoveries.find((item) => !item.errorMessage && item.pageUrl)?.pageUrl;
 
     return {
@@ -99,6 +108,7 @@ export async function collectQuoteRequest(forcedMatchMode?: QuoteMatchMode): Pro
       matchMode,
       productQuery,
       productUrl: discoveredProductUrl,
+      vendorProductUrls,
       ...optionAssignments,
       vendors: config.defaultVendors,
       parallelizeVendors
