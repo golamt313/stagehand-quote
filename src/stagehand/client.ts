@@ -25,11 +25,24 @@ interface StagehandCtor {
       awaitActivePage(timeoutMs?: number): Promise<StagehandPageLike>;
       newPage(url?: string): Promise<StagehandPageLike>;
     };
-    act(instruction: string, options?: { page?: StagehandPageLike; timeout?: number }): Promise<unknown>;
-    extract(instruction: string, options?: { page?: StagehandPageLike; timeout?: number }): Promise<unknown>;
+    act(instruction: string, options?: StagehandCallOptions): Promise<unknown>;
+    extract(instruction: string, options?: StagehandCallOptions): Promise<unknown>;
     history: Promise<readonly unknown[]>;
     close(): Promise<void>;
   };
+}
+
+interface StagehandModelConfiguration {
+  provider?: string;
+  modelName: string;
+  apiKey?: string;
+  baseURL?: string;
+}
+
+interface StagehandCallOptions {
+  page?: StagehandPageLike;
+  timeout?: number;
+  model?: string | StagehandModelConfiguration;
 }
 
 export async function createStagehandSession(): Promise<StagehandSession> {
@@ -47,8 +60,11 @@ export async function createStagehandSession(): Promise<StagehandSession> {
   }
 
   const requestedModelName = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct";
+  const fallbackRequestedModelName =
+    process.env.STAGEHAND_JSON_FALLBACK_MODEL ?? requestedModelName;
   const baseURL = process.env.NANO_GPT_BASE_URL ?? "https://nano-gpt.com/api/v1";
   const modelName = normalizeModelNameForOpenAICompatible(requestedModelName);
+  const fallbackModelName = normalizeModelNameForOpenAICompatible(fallbackRequestedModelName);
   const verbose = normalizeVerboseLevel(process.env.STAGEHAND_VERBOSE);
   const internalLogsEnabled = Number(process.env.STAGEHAND_INTERNAL_LOGS ?? 0) > 0;
   const stagehandLogger = internalLogsEnabled
@@ -78,6 +94,43 @@ export async function createStagehandSession(): Promise<StagehandSession> {
 
   await stagehand.init();
 
+  const jsonFallbackModel =
+    fallbackModelName !== modelName
+      ? {
+          provider: "openai",
+          modelName: fallbackModelName,
+          apiKey,
+          baseURL
+        }
+      : undefined;
+  let loggedJsonFallback = false;
+
+  const runWithJsonFallback = async <T>(
+    actionLabel: "act" | "extract",
+    run: (options?: StagehandCallOptions) => Promise<T>,
+    baseOptions: StagehandCallOptions
+  ): Promise<T> => {
+    try {
+      return await run(baseOptions);
+    } catch (error) {
+      if (!jsonFallbackModel || !isInvalidJsonResponseError(error)) {
+        throw error;
+      }
+
+      if (!loggedJsonFallback) {
+        process.stderr.write(
+          `[stagehand] ${actionLabel} received invalid JSON from ${modelName}; retrying with ${fallbackModelName}\n`
+        );
+        loggedJsonFallback = true;
+      }
+
+      return run({
+        ...baseOptions,
+        model: jsonFallbackModel
+      });
+    }
+  };
+
   const getPage = async (): Promise<StagehandPageLike> => {
     return (
       stagehand.context.activePage() ??
@@ -93,11 +146,15 @@ export async function createStagehandSession(): Promise<StagehandSession> {
       },
       act: async (instruction: string) => {
         const page = await getPage();
-        return stagehand.act(instruction, { page });
+        return runWithJsonFallback("act", (options) => stagehand.act(instruction, options), { page });
       },
       extract: async <T>(instruction: string) => {
         const page = await getPage();
-        return (await stagehand.extract(instruction, { page })) as T;
+        return (await runWithJsonFallback(
+          "extract",
+          (options) => stagehand.extract(instruction, options),
+          { page }
+        )) as T;
       },
       title: async () => {
         const page = await getPage();
@@ -144,4 +201,13 @@ function normalizeVerboseLevel(value: string | undefined): 0 | 1 | 2 {
     return parsed;
   }
   return 0;
+}
+
+function isInvalidJsonResponseError(error: unknown): boolean {
+  const message = asErrorMessage(error).toLowerCase();
+  return (
+    message.includes("invalid json response") ||
+    message.includes("non-json") ||
+    message.includes("json parse")
+  );
 }

@@ -16,6 +16,7 @@ async function main(): Promise<void> {
 
   if (options.model) {
     process.env.STAGEHAND_MODEL = options.model;
+    process.env.STAGEHAND_JSON_FALLBACK_MODEL = options.model;
     process.stdout.write(`Using model override: ${options.model}\n`);
   }
 
@@ -88,12 +89,11 @@ function buildDefaultQuoteRequest(): QuoteRequest {
     runId: makeRunId(),
     requestedAtIso: new Date().toISOString(),
     productType: "business-cards",
-    quantity: 500,
+    quantity: 1000,
     size: "3.5 x 2",
-    paperStock: "14pt Gloss",
+    paperStock: "16pt C2S Cardstock",
     colorSpec: "4/4",
-    finish: "High Gloss UV",
-    vendors: config.defaultVendors,
+    vendors: ["allprocolor"],
     parallelizeVendors: false
   };
 }

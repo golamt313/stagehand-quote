@@ -40,6 +40,7 @@ Default LLM settings are preconfigured for nano-gpt OpenAI-compatible routing:
 
 - `NANO_GPT_BASE_URL=https://nano-gpt.com/api/v1`
 - `STAGEHAND_MODEL=openai/moonshotai/kimi-k2-instruct`
+- `STAGEHAND_JSON_FALLBACK_MODEL=openai/moonshotai/kimi-k2-instruct` (optional compatibility fallback for Stagehand act/extract)
 
 Terminal logging behavior:
 
@@ -50,7 +51,7 @@ Terminal logging behavior:
 
 Why the `openai/` prefix matters: Stagehand parses `provider/model` for aiSDK routing. Even though nano-gpt routes to Moonshot behind the scenes, the transport is OpenAI-compatible, so Stagehand must see provider `openai`.
 
-Note: `moonshotai/kimi-k2.5:thinking` currently returns `Invalid JSON response` with Stagehand act/extract in this setup, so `kimi-k2-instruct` is the safer default for now.
+Note: structured extraction/analysis uses strict JSON schema responses. If Stagehand `act`/`extract` receives invalid JSON from a model, we automatically retry with `STAGEHAND_JSON_FALLBACK_MODEL`.
 
 3. Build and run:
 
@@ -59,7 +60,7 @@ npm run build
 npm start
 ```
 
-Run a non-interactive default quote (500 business cards, 14pt gloss, UV, both sides):
+Run a non-interactive default quote (1000 business cards, 3.5 x 2, 16pt C2S, both sides, allprocolor only):
 
 ```bash
 npm start -- --default

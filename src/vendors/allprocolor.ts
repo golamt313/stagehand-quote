@@ -43,10 +43,21 @@ interface RequestedConfigMatch {
 interface ProgressReporter {
   loading(percent: number, message: string): void;
   pending(percent: number, message: string): void;
+  heartbeat(percent: number, message: string): void;
   done(percent: number, message: string): void;
   warn(percent: number, message: string): void;
   fail(percent: number, message: string): void;
+  clearTransientLine(): void;
 }
+
+interface ProgressLineOptions {
+  transient?: boolean;
+}
+
+const transientLineState = {
+  active: false,
+  length: 0
+};
 
 export class AllProColorAdapter implements VendorAdapter {
   readonly vendorId = "allprocolor" as const;
@@ -374,7 +385,7 @@ async function runWithRealtimeStatus<T>(args: {
 
   const interval = setInterval(() => {
     const elapsedSec = Math.max(1, Math.floor((Date.now() - startedAt) / 1000));
-    args.progress.pending(
+    args.progress.heartbeat(
       args.percent,
       `${args.label} in progress (${elapsedSec}s) - ${args.heartbeatDetail}`
     );
@@ -384,6 +395,7 @@ async function runWithRealtimeStatus<T>(args: {
     return await args.task();
   } finally {
     clearInterval(interval);
+    args.progress.clearTransientLine();
   }
 }
 
@@ -402,12 +414,15 @@ function createProgressReporter(vendorId: string, attempt: number, totalAttempts
       emitProgressLine(prefix, percent, "loading", message),
     pending: (percent: number, message: string) =>
       emitProgressLine(prefix, percent, "pending", message),
+    heartbeat: (percent: number, message: string) =>
+      emitProgressLine(prefix, percent, "pending", message, { transient: true }),
     done: (percent: number, message: string) =>
       emitProgressLine(prefix, percent, "done", message),
     warn: (percent: number, message: string) =>
       emitProgressLine(prefix, percent, "warn", message),
     fail: (percent: number, message: string) =>
-      emitProgressLine(prefix, percent, "fail", message)
+      emitProgressLine(prefix, percent, "fail", message),
+    clearTransientLine: () => clearTransientProgressLine()
   };
 }
 
@@ -415,7 +430,8 @@ function emitProgressLine(
   prefix: string,
   percent: number,
   state: "pending" | "loading" | "done" | "warn" | "fail",
-  message: string
+  message: string,
+  options: ProgressLineOptions = {}
 ): void {
   const icon =
     state === "pending"
@@ -428,8 +444,36 @@ function emitProgressLine(
             ? "[!]"
             : "[x]";
   const safePercent = Math.max(0, Math.min(100, Math.round(percent)));
-  const safeMessage = truncateForTerminal(message, 120);
-  process.stdout.write(`${icon} ${String(safePercent).padStart(3)}% ${prefix} - ${safeMessage}\n`);
+  const safeMessage = truncateForTerminal(message, 96);
+  const line = fitToTerminalWidth(`${icon} ${String(safePercent).padStart(3)}% ${prefix} - ${safeMessage}`);
+
+  if (options.transient && process.stdout.isTTY) {
+    renderTransientProgressLine(line);
+    return;
+  }
+
+  clearTransientProgressLine();
+  process.stdout.write(`${line}\n`);
+}
+
+function renderTransientProgressLine(line: string): void {
+  const trailingPadding = Math.max(0, transientLineState.length - line.length);
+  const clearSuffix = trailingPadding ? " ".repeat(trailingPadding) : "";
+
+  process.stdout.write(`\r${line}${clearSuffix}`);
+  transientLineState.active = true;
+  transientLineState.length = line.length;
+}
+
+function clearTransientProgressLine(): void {
+  if (!transientLineState.active || !process.stdout.isTTY) {
+    return;
+  }
+
+  const blankLine = transientLineState.length ? " ".repeat(transientLineState.length) : "";
+  process.stdout.write(`\r${blankLine}\r`);
+  transientLineState.active = false;
+  transientLineState.length = 0;
 }
 
 function humanizeStep(step: string): string {
@@ -442,6 +486,24 @@ function truncateForTerminal(value: string, max = 180): string {
     return clean;
   }
   return `${clean.slice(0, max - 3)}...`;
+}
+
+function fitToTerminalWidth(value: string): string {
+  if (!process.stdout.isTTY) {
+    return value;
+  }
+
+  const columns = process.stdout.columns ?? 0;
+  if (columns <= 4) {
+    return value;
+  }
+
+  const max = Math.max(4, columns - 1);
+  if (value.length <= max) {
+    return value;
+  }
+
+  return `${value.slice(0, max - 3)}...`;
 }
 
 function getProductIntent(productType: QuoteRequest["productType"]): {
