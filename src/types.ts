@@ -7,10 +7,13 @@ export type ProductType =
   | "calendar"
   | "custom";
 
+export type QuoteMatchMode = "strict" | "permissive";
+
 export interface QuoteRequest {
   runId: string;
   requestedAtIso: string;
   productType: ProductType;
+  matchMode: QuoteMatchMode;
   productQuery?: string;
   productUrl?: string;
   quantity?: number;

@@ -3,7 +3,7 @@ import path from "node:path";
 import { config } from "./config.js";
 import { collectQuoteRequest, normalizeNaturalLanguageQuote } from "./cli/prompts.js";
 import { runQuoteRequest } from "./orchestrator.js";
-import type { QuoteRequest } from "./types.js";
+import type { QuoteMatchMode, QuoteRequest } from "./types.js";
 import { makeRunId } from "./utils.js";
 
 async function main(): Promise<void> {
@@ -21,11 +21,14 @@ async function main(): Promise<void> {
     process.stdout.write(`Using model override: ${modelOverride}\n`);
   }
 
+  const modeOverride = resolveMatchModeOverride(options);
+  const defaultMatchMode = getDefaultMatchMode();
+
   const request = options.query
-    ? await buildQueryQuoteRequest(options.query)
+    ? await buildQueryQuoteRequest(options.query, modeOverride ?? defaultMatchMode)
     : options.defaultQuote
-      ? buildDefaultQuoteRequest()
-      : await collectQuoteRequest();
+      ? buildDefaultQuoteRequest(modeOverride ?? defaultMatchMode)
+      : await collectQuoteRequest(modeOverride);
   const report = await runQuoteRequest(request);
 
   process.stdout.write("\nQuote run complete\n");
@@ -52,8 +55,35 @@ async function main(): Promise<void> {
 interface CliOptions {
   defaultQuote: boolean;
   model?: string;
+  matchMode?: QuoteMatchMode;
   query?: string;
   help: boolean;
+}
+
+function normalizeMatchMode(value: string | undefined): QuoteMatchMode | undefined {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) {
+    return undefined;
+  }
+  if (normalized === "strict") {
+    return "strict";
+  }
+  if (normalized === "permissive") {
+    return "permissive";
+  }
+  return undefined;
+}
+
+function getDefaultMatchMode(): QuoteMatchMode {
+  return normalizeMatchMode(process.env.QUOTE_MATCH_MODE) ?? "strict";
+}
+
+function resolveMatchModeOverride(options: CliOptions): QuoteMatchMode | undefined {
+  if (options.matchMode) {
+    return options.matchMode;
+  }
+
+  return normalizeMatchMode(process.env.npm_config_mode);
 }
 
 function resolveModelOverride(options: CliOptions): string | undefined {
@@ -114,6 +144,44 @@ function parseCliOptions(args: string[]): CliOptions {
       continue;
     }
 
+    if (arg === "--mode" && args[idx + 1]) {
+      const mode = normalizeMatchMode(args[idx + 1]);
+      if (!mode) {
+        throw new Error(`Invalid --mode value: ${args[idx + 1]}. Use 'strict' or 'permissive'.`);
+      }
+      options.matchMode = mode;
+      idx += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--mode=")) {
+      const rawMode = arg.slice("--mode=".length);
+      const mode = normalizeMatchMode(rawMode);
+      if (!mode) {
+        throw new Error(`Invalid --mode value: ${rawMode}. Use 'strict' or 'permissive'.`);
+      }
+      options.matchMode = mode;
+      continue;
+    }
+
+    if (arg === "--strict") {
+      options.matchMode = "strict";
+      continue;
+    }
+
+    if (arg === "--permissive") {
+      options.matchMode = "permissive";
+      continue;
+    }
+
+    if (!arg.startsWith("-") && !options.matchMode && process.env.npm_config_mode === "true") {
+      const positionalMode = normalizeMatchMode(arg);
+      if (positionalMode) {
+        options.matchMode = positionalMode;
+        continue;
+      }
+    }
+
     if (arg.startsWith("--query=")) {
       options.query = arg.slice("--query=".length);
       continue;
@@ -137,11 +205,12 @@ function readNpmBooleanConfig(name: string): boolean {
   return raw === "true" || raw === "1";
 }
 
-function buildDefaultQuoteRequest(): QuoteRequest {
+function buildDefaultQuoteRequest(matchMode: QuoteMatchMode): QuoteRequest {
   return {
     runId: makeRunId(),
     requestedAtIso: new Date().toISOString(),
     productType: "business-cards",
+    matchMode,
     productQuery: "business cards",
     quantity: 1000,
     size: "3.5 x 2",
@@ -152,12 +221,13 @@ function buildDefaultQuoteRequest(): QuoteRequest {
   };
 }
 
-async function buildQueryQuoteRequest(query: string): Promise<QuoteRequest> {
+async function buildQueryQuoteRequest(query: string, matchMode: QuoteMatchMode): Promise<QuoteRequest> {
   const normalized = await normalizeNaturalLanguageQuote(query);
   return {
     runId: makeRunId(),
     requestedAtIso: new Date().toISOString(),
     productType: normalized.productType,
+    matchMode,
     productQuery: normalized.productQuery,
     quantity: normalized.quantity,
     size: normalized.size,
@@ -175,6 +245,9 @@ function printHelp(): void {
   process.stdout.write("stagehand-quote options:\n");
   process.stdout.write("  --default            Run default quote without prompts\n");
   process.stdout.write("  --query <text>       Run a natural-language quote query\n");
+  process.stdout.write("  --mode <mode>        strict | permissive (default: strict)\n");
+  process.stdout.write("  --strict             Shortcut for --mode strict\n");
+  process.stdout.write("  --permissive         Shortcut for --mode permissive\n");
   process.stdout.write("  --model <model-id>   Override STAGEHAND_MODEL for this run\n");
   process.stdout.write("  --help, -h           Show this help\n\n");
   process.stdout.write("Example:\n");

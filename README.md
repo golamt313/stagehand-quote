@@ -6,7 +6,7 @@ Local-first AI quote automation scaffold using Stagehand and TypeScript.
 
 - Interactive CLI prompts for quote input, including natural-language normalization
 - Canonical request/response contracts for vendor-neutral orchestration
-- AllProColor adapter with deterministic any-product URL resolution, category drilldown, and profile-aware configuration
+- AllProColor adapter with AI-routed product resolution, AI-driven option application, and strict product-context validation
 - Anti-bot default policy: mark vendor as blocked and continue
 - Local artifacts for every run (`request.json`, per-vendor `raw.json`, `result.json`, and `report.json`)
 
@@ -33,9 +33,7 @@ Optional AllProColor credentials can be set if you want automatic login recovery
 
 - `ALLPROCOLOR_EMAIL`
 - `ALLPROCOLOR_PASSWORD`
-- `ALLPROCOLOR_DETERMINISTIC=1` (default; enables deterministic configurator option selection after AI routing)
 - `ALLPROCOLOR_AI_MODAL_DISMISS=0` (default; set to `1` to let AI try closing unknown modals)
-- `ALLPROCOLOR_AI_CONFIG_FALLBACK=1` (default; set to `0` to disable AI configuration fallback if deterministic flow cannot find price)
 
 If these are not set, the bot continues without login and routes back to product pages.
 
@@ -51,6 +49,7 @@ Terminal logging behavior:
 - Verbose Stagehand JSON logs are hidden by default.
 - Set `STAGEHAND_INTERNAL_LOGS=1` only if you want internal Stagehand logs for debugging.
 - Configure heartbeat interval for in-progress lines with `QUOTE_PROGRESS_HEARTBEAT_MS` (default `4000`).
+- Configure match policy with `QUOTE_MATCH_MODE` (`strict` by default, optional `permissive`).
 
 Model IDs can be passed as plain Nano-GPT IDs (for example `moonshotai/kimi-k2-instruct-0711` or `claude-haiku-4-5-20251001`) or with provider prefixes (for example `openai/...`, `anthropic/...`). The integration preserves known aiSDK provider prefixes (`openai`, `anthropic`, etc.); otherwise it normalizes to `openai/<model-id>` for Nano-GPT OpenAI-compatible routing.
 
@@ -73,6 +72,12 @@ Run a natural-language quote request (auto-resolves product URL from product nam
 
 ```bash
 npm start -- --query "2500 door hanger 4.25 x 11 14pt gloss 4/4"
+```
+
+Run in permissive mode (accept closest available options when exact option is unavailable):
+
+```bash
+npm start -- --query "brochure 1000 tri-fold 8.5x11" --mode permissive
 ```
 
 Override model per run by passing a nano-gpt model ID:
@@ -137,7 +142,8 @@ Including:
 - Natural-language product requests are normalized, then routed by AI to the best AllProColor product URL from discovered menu/search candidates.
 - Routing uses AI verification and hard-fails when no candidate can be confidently matched after two AI attempts.
 - Category/listing URLs are automatically drilled down to a direct child product configurator when possible.
-- The adapter detects configurator profile at runtime (`standard_m13` vs `banner`) and applies profile-specific deterministic selectors.
-- If deterministic extraction cannot produce numeric pricing, AI fallback can continue configuration/extraction (controlled by `ALLPROCOLOR_AI_CONFIG_FALLBACK`).
+- After routing, configurator option selection is AI-driven (analyze -> act -> verify loops) with strict product-context checks.
+- Match mode is user-selectable per run: `strict` fails on option mismatches, while `permissive` allows closest available substitutions.
+- Quote extraction still uses deterministic DOM reads first, with AI parsing fallback when needed.
 - If anti-bot or challenge pages appear, this v1 policy marks the vendor as `blocked`.
 - Sinalite remains available in code but is not the default flow while login handling is deferred.

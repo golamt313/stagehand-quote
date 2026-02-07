@@ -2,7 +2,7 @@ import path from "node:path";
 import { inferBlockedReason, isAntiBotText } from "../antiBot.js";
 import { createStagehandSession } from "../stagehand/client.js";
 import type { StagehandSession } from "../stagehand/client.js";
-import { QuoteRequest, QuoteResult, RetryPolicy, VendorQuoteRaw } from "../types.js";
+import { QuoteMatchMode, QuoteRequest, QuoteResult, RetryPolicy, VendorQuoteRaw } from "../types.js";
 import { asErrorMessage, clamp, ensureDir, sleep, withTimeout, writeJson } from "../utils.js";
 import { VendorAdapter } from "./base.js";
 
@@ -122,7 +122,6 @@ export class AllProColorAdapter implements VendorAdapter {
         progress.done(10, "Browser session ready");
 
         const productIntent = getProductIntent(request);
-        const deterministicPreferred = shouldUseDeterministicAllProFlow(request);
         const navigationNotes: string[] = [];
 
         currentStep = "open_homepage";
@@ -165,53 +164,22 @@ export class AllProColorAdapter implements VendorAdapter {
           progress,
           percent: 55,
           label: "Configuring options and waiting for pricing",
-          heartbeatDetail: deterministicPreferred
-            ? "applying deterministic configurator selections"
-            : "awaiting AI option selection and price refresh",
-          task: async () => {
-            const reportStep = (step: number, total: number, message: string): void => {
-              const base = 55;
-              const span = 30;
-              const percent = Math.min(85, base + Math.floor((step / total) * span));
-              progress.loading(percent, `${message} (${step}/${total})`);
-            };
-
-            if (deterministicPreferred) {
-              const deterministicExtracted = await configureAndExtractQuoteDeterministically(
-                activeSession,
-                request,
-                retryPolicy.stepTimeoutMs,
-                extractionNotes,
-                reportStep
-              );
-
-              if (deterministicExtracted && hasPricingSignal(deterministicExtracted)) {
-                return deterministicExtracted;
-              }
-
-              const allowAiFallback = ["1", "true", "yes", "on"].includes(
-                (process.env.ALLPROCOLOR_AI_CONFIG_FALLBACK ?? "1").trim().toLowerCase()
-              );
-              if (!allowAiFallback) {
-                extractionNotes.push(
-                  "Deterministic extractor did not produce numeric pricing; AI configurator fallback disabled."
-                );
-                return deterministicExtracted ?? {};
-              }
-
-              extractionNotes.push("Deterministic extractor did not produce numeric pricing; falling back to AI flow.");
-            }
-
-            return configureAndExtractQuote(
+          heartbeatDetail: "awaiting AI option selection and price refresh",
+          task: () =>
+            configureAndExtractQuote(
               activeSession,
               productIntent,
               request,
               retryPolicy.stepTimeoutMs,
               extractionNotes,
               credentials,
-              reportStep
-            );
-          }
+              (step, total, message) => {
+                const base = 55;
+                const span = 30;
+                const percent = Math.min(85, base + Math.floor((step / total) * span));
+                progress.loading(percent, `${message} (${step}/${total})`);
+              }
+            )
         });
         progress.done(86, "Quote extraction complete");
 
@@ -304,18 +272,53 @@ export class AllProColorAdapter implements VendorAdapter {
         const parsedPrice = parsePrice(priceText);
         const hasNumericPricingSignal = parsedPrice !== undefined;
         const isTargetProduct = productMatch.matches;
-        const confidence = clamp(hasNumericPricingSignal && isTargetProduct ? 0.85 : 0.25, 0, 1);
+        const matchMode = getQuoteMatchMode(request);
+        const matchValidationNotes: string[] = [];
+
+        let configMatch: RequestedConfigMatch | undefined;
+        let matchesRequestedConfig = true;
+
+        if (hasNumericPricingSignal && isTargetProduct) {
+          configMatch = await assessRequestedConfigMatch(activeSession, request, extracted).catch((error) => {
+            matchValidationNotes.push(`Configuration match validation failed: ${asErrorMessage(error)}`);
+            return undefined;
+          });
+
+          if (configMatch) {
+            matchesRequestedConfig = configMatch.matchesRequestedConfig;
+          } else if (matchMode === "strict") {
+            matchesRequestedConfig = false;
+            matchValidationNotes.push("Strict mode: unable to verify whether selected options match requested options.");
+          }
+        }
+
+        if (!matchesRequestedConfig && configMatch) {
+          matchValidationNotes.push(`Configuration mismatch: ${configMatch.reason}`);
+        }
+
+        const canSucceed =
+          hasNumericPricingSignal &&
+          isTargetProduct &&
+          (matchMode === "permissive" || matchesRequestedConfig);
+
+        const confidence = clamp(
+          canSucceed ? (matchMode === "permissive" && !matchesRequestedConfig ? 0.65 : 0.85) : 0.25,
+          0,
+          1
+        );
 
         const notes = [
-          "AI-routed Stagehand flow executed against AllProColor with deterministic configurator selection.",
+          "AI-routed Stagehand flow executed against AllProColor with AI-driven configurator selection.",
+          `Match mode: ${matchMode}.`,
           ...navigationNotes,
           ...extractionNotes,
+          ...matchValidationNotes,
           isTargetProduct ? "Confirmed target product context." : `Detected different product context: ${productMatch.detectedProduct}.`
         ];
 
         const result: QuoteResult = {
           vendorId: this.vendorId,
-          status: hasNumericPricingSignal && isTargetProduct ? "success" : "failed",
+          status: canSucceed ? "success" : "failed",
           price: parsedPrice,
           priceText,
           currency: parsedPrice ? inferCurrency(`${priceText ?? ""} ${shippingText ?? ""}`) : undefined,
@@ -327,10 +330,12 @@ export class AllProColorAdapter implements VendorAdapter {
           finishedAtIso: new Date().toISOString(),
           attemptCount: attempt,
           errorMessage:
-            hasNumericPricingSignal && isTargetProduct
+            canSucceed
               ? undefined
               : !isTargetProduct
                 ? `Extracted quote from non-target product context: ${productMatch.detectedProduct}`
+                : matchMode === "strict" && !matchesRequestedConfig
+                  ? `Strict mode requires exact requested configuration match.${configMatch?.reason ? ` ${configMatch.reason}` : ""}`
                 : priceText
                   ? `Could not extract numeric pricing from current page (extracted: ${priceText}).`
                   : "Could not extract numeric pricing from current page.",
@@ -1949,6 +1954,7 @@ async function configureAndExtractQuote(
 ): Promise<ExtractedQuote> {
   let lastExtracted: ExtractedQuote | undefined;
   const totalSteps = 12;
+  const strictMode = getQuoteMatchMode(request) === "strict";
 
   for (let step = 1; step <= totalSteps; step += 1) {
     onProgress?.(step, totalSteps, "Analyzing current configurator state");
@@ -1996,6 +2002,11 @@ async function configureAndExtractQuote(
       }
 
       notes.push(`Price visible but configuration mismatch: ${configMatch?.reason ?? "unknown mismatch"}.`);
+      if (!strictMode) {
+        notes.push("Permissive mode: accepting closest available configuration.");
+        return stateExtracted;
+      }
+
       if (configMatch?.nextAction) {
         await withTimeout(
           session.page.act(`${configMatch.nextAction} Perform exactly one action only and stay on current product page.`),
@@ -2045,6 +2056,11 @@ async function configureAndExtractQuote(
       }
 
       notes.push(`Price visible but configuration mismatch: ${configMatch?.reason ?? "unknown mismatch"}.`);
+      if (!strictMode) {
+        notes.push("Permissive mode: accepting closest available configuration.");
+        return extracted;
+      }
+
       if (configMatch?.nextAction) {
         await withTimeout(
           session.page.act(`${configMatch.nextAction} Perform exactly one action only and stay on current product page.`),
@@ -2140,6 +2156,10 @@ function hasNumericPriceText(value: string | null | undefined): boolean {
   return parsePrice(normalizeExtractedText(value)) !== undefined;
 }
 
+function getQuoteMatchMode(request: QuoteRequest): QuoteMatchMode {
+  return request.matchMode === "permissive" ? "permissive" : "strict";
+}
+
 async function analyzeQuoteProgress(
   session: StagehandSession,
   intent: ProductIntent,
@@ -2232,6 +2252,7 @@ async function assessRequestedConfigMatch(
     prompt: [
       "Determine whether the currently displayed priced configuration matches the requested quote configuration.",
       `Requested: productType=${request.productType}, productQuery=${request.productQuery ?? "n/a"}, options=${formatRequestedOptionSummary(request)}.`,
+      `Match mode: ${getQuoteMatchMode(request)}.`,
       `Current URL: ${pageUrl}`,
       `Current title: ${pageTitle}`,
       `Extracted summary: ${JSON.stringify(extracted)}`,

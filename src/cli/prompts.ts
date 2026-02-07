@@ -1,7 +1,7 @@
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { config } from "../config.js";
-import { ProductType, QuoteRequest } from "../types.js";
+import { ProductType, QuoteMatchMode, QuoteRequest } from "../types.js";
 import { makeRunId } from "../utils.js";
 
 interface NormalizedNaturalQuote {
@@ -21,7 +21,7 @@ interface PromptOption<T> {
   value: T;
 }
 
-export async function collectQuoteRequest(): Promise<QuoteRequest> {
+export async function collectQuoteRequest(forcedMatchMode?: QuoteMatchMode): Promise<QuoteRequest> {
   const rl = createInterface({ input, output });
   try {
     output.write("\nLocal-first quote run\n");
@@ -33,12 +33,14 @@ export async function collectQuoteRequest(): Promise<QuoteRequest> {
     );
     if (naturalInput) {
       const normalized = await normalizeNaturalLanguageQuote(naturalInput);
+      const matchMode = forcedMatchMode ?? (await askQuoteMatchMode(rl, getDefaultMatchMode()));
       const parallelizeVendors = await askYesNo(rl, "Run vendors in parallel?", false);
 
       return {
         runId: makeRunId(),
         requestedAtIso: new Date().toISOString(),
         productType: normalized.productType,
+        matchMode,
         productQuery: normalized.productQuery,
         quantity: normalized.quantity,
         size: normalized.size,
@@ -66,12 +68,14 @@ export async function collectQuoteRequest(): Promise<QuoteRequest> {
     const finish = await askOptionalText(rl, "Finish (optional)");
     const turnaround = await askOptionalText(rl, "Turnaround (optional)");
     const postalCode = await askOptionalText(rl, "Shipping postal code (optional)");
+    const matchMode = forcedMatchMode ?? (await askQuoteMatchMode(rl, getDefaultMatchMode()));
     const parallelizeVendors = await askYesNo(rl, "Run vendors in parallel?", false);
 
     return {
       runId: makeRunId(),
       requestedAtIso: new Date().toISOString(),
       productType,
+      matchMode,
       productQuery: productTypeToDisplayName(productType),
       quantity: productOptions.quantity,
       size: productOptions.size,
@@ -85,6 +89,46 @@ export async function collectQuoteRequest(): Promise<QuoteRequest> {
     };
   } finally {
     rl.close();
+  }
+}
+
+function normalizeMatchMode(value: string | undefined): QuoteMatchMode | undefined {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) {
+    return undefined;
+  }
+  if (normalized === "strict") {
+    return "strict";
+  }
+  if (normalized === "permissive") {
+    return "permissive";
+  }
+  return undefined;
+}
+
+function getDefaultMatchMode(): QuoteMatchMode {
+  return normalizeMatchMode(process.env.QUOTE_MATCH_MODE) ?? "strict";
+}
+
+async function askQuoteMatchMode(
+  rl: ReturnType<typeof createInterface>,
+  defaultMode: QuoteMatchMode
+): Promise<QuoteMatchMode> {
+  while (true) {
+    const answer = await rl.question(
+      `Match mode strict|permissive [${defaultMode}] (strict fails on mismatches): `
+    );
+    const trimmed = answer.trim();
+    if (!trimmed) {
+      return defaultMode;
+    }
+
+    const parsed = normalizeMatchMode(trimmed);
+    if (parsed) {
+      return parsed;
+    }
+
+    output.write("Invalid mode. Enter 'strict' or 'permissive'.\n");
   }
 }
 
