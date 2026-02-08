@@ -86,6 +86,8 @@ Run in permissive mode (accept closest available options when exact option is un
 npm start -- --query "brochure 1000 tri-fold 8.5x11" --mode permissive
 ```
 
+In interactive terminals, strict-mode mismatches can trigger AI-generated clarification questions and a single automatic strict rerun after you answer them.
+
 Override model per run by passing a model ID:
 
 ```bash

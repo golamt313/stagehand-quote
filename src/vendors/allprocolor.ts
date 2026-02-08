@@ -1693,6 +1693,11 @@ async function selectConfiguratorOptionByPatterns(
         }))
         .filter((option) => option.value && option.normalized.length > 0);
 
+      const chooseByExactPhrase = options.find((option) =>
+        targetPatterns.some(
+          (pattern) => option.normalized === pattern || option.normalized.includes(pattern)
+        )
+      );
       const chooseByAllTokens = options.find((option) =>
         targetPatterns.some((pattern) => {
           const tokens = pattern.split(" ").filter(Boolean);
@@ -1706,7 +1711,7 @@ async function selectConfiguratorOptionByPatterns(
         })
       );
 
-      const selected = chooseByAllTokens ?? chooseByAnyToken;
+      const selected = chooseByExactPhrase ?? chooseByAllTokens ?? chooseByAnyToken;
       if (!selected) {
         return {
           applied: false,
@@ -2275,8 +2280,73 @@ async function configureAndExtractQuote(
   let stallCount = 0;
   let bestProgressScore = -1;
   const strictMode = getQuoteMatchMode(request) === "strict";
+  let notFoundActFailureCount = 0;
+  let deterministicFallbackAttempted = false;
+
+  const maybeRunDeterministicFallback = async (): Promise<ExtractedQuote | undefined> => {
+    if (deterministicFallbackAttempted || notFoundActFailureCount < 2) {
+      return undefined;
+    }
+
+    deterministicFallbackAttempted = true;
+    notes.push(
+      `Repeated AI action failures (Not Found x${notFoundActFailureCount}) detected; switching to deterministic option fallback.`
+    );
+    onProgress?.(step, plannedSteps, "Applying deterministic fallback options");
+
+    const deterministicExtracted = await configureAndExtractQuoteDeterministically(
+      session,
+      request,
+      stepTimeoutMs,
+      notes,
+      onProgress
+    ).catch((error) => {
+      notes.push(`Deterministic fallback failed: ${asErrorMessage(error)}`);
+      return undefined;
+    });
+
+    if (!deterministicExtracted) {
+      notes.push("Deterministic fallback returned no extractable quote details.");
+      return undefined;
+    }
+
+    lastExtracted = deterministicExtracted;
+    if (!hasPricingSignal(deterministicExtracted)) {
+      notes.push("Deterministic fallback did not produce numeric pricing.");
+      return undefined;
+    }
+
+    const deterministicMatch = await assessRequestedConfigMatch(
+      session,
+      request,
+      deterministicExtracted
+    ).catch((error) => {
+      notes.push(`Deterministic fallback match check failed: ${asErrorMessage(error)}`);
+      return undefined;
+    });
+
+    if (deterministicMatch?.matchesRequestedConfig) {
+      notes.push("Deterministic fallback matched requested configuration.");
+      return deterministicExtracted;
+    }
+
+    notes.push(
+      `Deterministic fallback mismatch: ${deterministicMatch?.reason ?? "unknown mismatch"}.`
+    );
+    if (!strictMode) {
+      notes.push("Permissive mode: accepting deterministic fallback closest configuration.");
+      return deterministicExtracted;
+    }
+
+    return undefined;
+  };
 
   while (step <= plannedSteps) {
+    const fallbackAfterAct = await maybeRunDeterministicFallback();
+    if (fallbackAfterAct) {
+      return fallbackAfterAct;
+    }
+
     onProgress?.(step, plannedSteps, "Analyzing current configurator state");
     await dismissLoginPromptIfPresent(session, stepTimeoutMs, notes);
     const state = await analyzeQuoteProgress(
@@ -2364,9 +2434,18 @@ async function configureAndExtractQuote(
           stepTimeoutMs,
           `Adjust requested config step ${step}`
         ).catch((error) => {
-          notes.push(`Adjust requested config step ${step} failed: ${asErrorMessage(error)}`);
+          const message = asErrorMessage(error);
+          notes.push(`Adjust requested config step ${step} failed: ${message}`);
+          if (isActNotFoundErrorMessage(message)) {
+            notFoundActFailureCount += 1;
+          }
         });
         await waitForConfiguratorUpdate(session, Math.min(stepTimeoutMs, 3500));
+
+        const deterministicFallbackExtracted = await maybeRunDeterministicFallback();
+        if (deterministicFallbackExtracted) {
+          return deterministicFallbackExtracted;
+        }
       }
       onProgress?.(step, plannedSteps, "Adjusting options toward requested configuration");
 
@@ -2391,10 +2470,19 @@ async function configureAndExtractQuote(
       stepTimeoutMs,
       `Configure progress step ${step}`
     ).catch((error) => {
-      notes.push(`Configure progress step ${step} failed: ${asErrorMessage(error)}`);
+      const message = asErrorMessage(error);
+      notes.push(`Configure progress step ${step} failed: ${message}`);
+      if (isActNotFoundErrorMessage(message)) {
+        notFoundActFailureCount += 1;
+      }
       return undefined;
     });
     onProgress?.(step, plannedSteps, "Applying next configurator action");
+
+    const deterministicFallbackExtracted = await maybeRunDeterministicFallback();
+    if (deterministicFallbackExtracted) {
+      return deterministicFallbackExtracted;
+    }
 
     if (actResult && readActSuccess(actResult) === false) {
       notes.push(`Configure progress step ${step} did not execute a browser action.`);
@@ -2426,9 +2514,18 @@ async function configureAndExtractQuote(
           stepTimeoutMs,
           `Adjust extracted config step ${step}`
         ).catch((error) => {
-          notes.push(`Adjust extracted config step ${step} failed: ${asErrorMessage(error)}`);
+          const message = asErrorMessage(error);
+          notes.push(`Adjust extracted config step ${step} failed: ${message}`);
+          if (isActNotFoundErrorMessage(message)) {
+            notFoundActFailureCount += 1;
+          }
         });
         await waitForConfiguratorUpdate(session, Math.min(stepTimeoutMs, 3500));
+
+        const deterministicFallbackExtracted = await maybeRunDeterministicFallback();
+        if (deterministicFallbackExtracted) {
+          return deterministicFallbackExtracted;
+        }
       }
     }
 
@@ -2503,6 +2600,10 @@ async function dismissLoginPromptIfPresent(
   ).catch((error) => {
     notes.push(`Login prompt dismissal check failed: ${asErrorMessage(error)}`);
   });
+}
+
+function isActNotFoundErrorMessage(message: string): boolean {
+  return /\bnot found\b/i.test(message);
 }
 
 function readActSuccess(result: unknown): boolean | undefined {

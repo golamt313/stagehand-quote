@@ -1,5 +1,6 @@
 import "dotenv/config";
 import path from "node:path";
+import { collectStrictClarificationRetryRequest } from "./cli/clarifications.js";
 import { config } from "./config.js";
 import { collectQuoteRequest, normalizeNaturalLanguageQuote } from "./cli/prompts.js";
 import {
@@ -45,7 +46,30 @@ async function main(): Promise<void> {
   request.stagehandModel = modelMetadata.stagehandModel;
   request.stagehandJsonFallbackModel = modelMetadata.stagehandJsonFallbackModel;
 
-  const report = await runQuoteRequest(request);
+  let report = await runQuoteRequest(request);
+
+  const clarificationRetry = await collectStrictClarificationRetryRequest(request, report);
+  if (clarificationRetry) {
+    const retryRequest: QuoteRequest = {
+      ...clarificationRetry.request,
+      runId: makeRunId(),
+      requestedAtIso: new Date().toISOString()
+    };
+
+    const retryModelMetadata = resolveEffectiveModels();
+    retryRequest.stagehandProvider = retryModelMetadata.stagehandProvider;
+    retryRequest.stagehandModel = retryModelMetadata.stagehandModel;
+    retryRequest.stagehandJsonFallbackModel = retryModelMetadata.stagehandJsonFallbackModel;
+
+    const previousRunId = report.runId;
+    process.stdout.write(
+      `\nApplying ${clarificationRetry.answeredCount} clarification answer${clarificationRetry.answeredCount === 1 ? "" : "s"} and rerunning strict mode once...\n`
+    );
+    report = await runQuoteRequest(retryRequest);
+    process.stdout.write(
+      `Clarification retry complete (${previousRunId} -> ${report.runId}; vendors: ${clarificationRetry.failingVendors.join(", ")}).\n`
+    );
+  }
 
   process.stdout.write("\nQuote run complete\n");
   process.stdout.write(`Run ID: ${report.runId}\n`);
