@@ -15,9 +15,18 @@ export interface StagehandPageLike {
   content(): Promise<string>;
 }
 
+export interface StagehandMetricsSnapshot {
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalReasoningTokens: number;
+  totalCachedInputTokens: number;
+  totalInferenceTimeMs: number;
+}
+
 export interface StagehandSession {
   page: StagehandPageLike;
   history(): Promise<unknown[]>;
+  metrics(): Promise<StagehandMetricsSnapshot>;
   close(): Promise<void>;
 }
 
@@ -32,6 +41,7 @@ interface StagehandCtor {
     act(instruction: string, options?: StagehandCallOptions): Promise<unknown>;
     extract(instruction: string, options?: StagehandCallOptions): Promise<unknown>;
     history: Promise<readonly unknown[]>;
+    metrics: Promise<unknown>;
     close(): Promise<void>;
   };
 }
@@ -179,8 +189,25 @@ export async function createStagehandSession(): Promise<StagehandSession> {
       }
     },
     history: async () => Array.from(await stagehand.history),
+    metrics: async () => normalizeStagehandMetrics(await stagehand.metrics),
     close: () => stagehand.close()
   };
+}
+
+function normalizeStagehandMetrics(value: unknown): StagehandMetricsSnapshot {
+  const metrics = value as Partial<Record<string, unknown>>;
+
+  return {
+    totalPromptTokens: toNumber(metrics.totalPromptTokens),
+    totalCompletionTokens: toNumber(metrics.totalCompletionTokens),
+    totalReasoningTokens: toNumber(metrics.totalReasoningTokens),
+    totalCachedInputTokens: toNumber(metrics.totalCachedInputTokens),
+    totalInferenceTimeMs: toNumber(metrics.totalInferenceTimeMs)
+  };
+}
+
+function toNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
 function normalizeModelNameForOpenAICompatible(modelName: string): string {

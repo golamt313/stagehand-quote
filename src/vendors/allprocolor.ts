@@ -5,8 +5,10 @@ import {
   resolveStagehandProviderConfig
 } from "../llm/provider.js";
 import { createStagehandSession } from "../stagehand/client.js";
-import type { StagehandSession } from "../stagehand/client.js";
+import type { StagehandMetricsSnapshot, StagehandSession } from "../stagehand/client.js";
 import {
+  LlmPerformanceSummary,
+  LlmStepMetrics,
   QuoteMatchMode,
   QuoteRequest,
   QuoteResult,
@@ -98,10 +100,145 @@ interface ProgressLineOptions {
   transient?: boolean;
 }
 
+interface DirectApiUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  reasoningTokens: number;
+  cachedInputTokens: number;
+}
+
+interface DirectApiCallMetrics {
+  label: string;
+  wallMs: number;
+  ttftMs?: number;
+  usage: DirectApiUsage;
+}
+
+interface StagehandUsageDelta {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  reasoningTokens: number;
+  cachedInputTokens: number;
+  inferenceMs: number;
+}
+
+interface StepCapture {
+  startedAtMs: number;
+  startedMetrics?: StagehandMetricsSnapshot;
+}
+
 const transientLineState = {
   active: false,
   length: 0
 };
+
+let activePerfCollector: VendorPerfCollector | undefined;
+
+class VendorPerfCollector {
+  private readonly startedAtMs = Date.now();
+  private readonly steps: LlmStepMetrics[] = [];
+
+  startStep(metrics: StagehandMetricsSnapshot | undefined): StepCapture {
+    return {
+      startedAtMs: Date.now(),
+      startedMetrics: metrics
+    };
+  }
+
+  recordStagehandStep(label: string, capture: StepCapture, endedMetrics: StagehandMetricsSnapshot | undefined): void {
+    const wallMs = Math.max(0, Date.now() - capture.startedAtMs);
+    const delta = diffStagehandMetrics(capture.startedMetrics, endedMetrics);
+    this.steps.push({
+      step: label,
+      source: "stagehand",
+      wallMs,
+      inferenceMs: delta.inferenceMs,
+      promptTokens: delta.promptTokens,
+      completionTokens: delta.completionTokens,
+      totalTokens: delta.totalTokens,
+      reasoningTokens: delta.reasoningTokens,
+      cachedInputTokens: delta.cachedInputTokens,
+      tokPerSec: computeTokPerSec(delta.completionTokens, delta.inferenceMs)
+    });
+  }
+
+  recordDirectApiStep(args: DirectApiCallMetrics): void {
+    this.steps.push({
+      step: args.label,
+      source: "direct_api",
+      wallMs: args.wallMs,
+      inferenceMs: args.wallMs,
+      ttftMs: args.ttftMs,
+      promptTokens: args.usage.promptTokens,
+      completionTokens: args.usage.completionTokens,
+      totalTokens: args.usage.totalTokens,
+      reasoningTokens: args.usage.reasoningTokens,
+      cachedInputTokens: args.usage.cachedInputTokens,
+      tokPerSec: computeTokPerSec(args.usage.completionTokens, args.wallMs)
+    });
+  }
+
+  formatLatestStepMetrics(): string {
+    const latest = this.steps[this.steps.length - 1];
+    if (!latest) {
+      return "perf: tok/s n/a ttft n/a";
+    }
+
+    const tokPerSec = latest.tokPerSec !== undefined ? latest.tokPerSec.toFixed(1) : "n/a";
+    const ttft = latest.ttftMs !== undefined ? `${Math.round(latest.ttftMs)}ms` : "n/a";
+    return `perf: tok/s ${tokPerSec} ttft ${ttft}`;
+  }
+
+  buildSummary(): LlmPerformanceSummary {
+    const totals = this.steps.reduce(
+      (acc, step) => {
+        acc.promptTokens += step.promptTokens;
+        acc.completionTokens += step.completionTokens;
+        acc.totalTokens += step.totalTokens;
+        acc.reasoningTokens += step.reasoningTokens;
+        acc.cachedInputTokens += step.cachedInputTokens;
+        acc.inferenceMs += step.inferenceMs;
+        if (step.ttftMs !== undefined) {
+          acc.ttftSumMs += step.ttftMs;
+          acc.ttftSamples += 1;
+        }
+        return acc;
+      },
+      {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        reasoningTokens: 0,
+        cachedInputTokens: 0,
+        inferenceMs: 0,
+        ttftSumMs: 0,
+        ttftSamples: 0
+      }
+    );
+
+    const hasStagehand = this.steps.some((step) => step.source === "stagehand");
+    const hasDirect = this.steps.some((step) => step.source === "direct_api");
+    const source = hasStagehand && hasDirect ? "mixed" : hasDirect ? "direct_api" : "stagehand";
+
+    return {
+      source,
+      wallMs: Math.max(0, Date.now() - this.startedAtMs),
+      inferenceMs: totals.inferenceMs,
+      ttftAvgMs: totals.ttftSamples > 0 ? totals.ttftSumMs / totals.ttftSamples : undefined,
+      ttftSamples: totals.ttftSamples,
+      promptTokens: totals.promptTokens,
+      completionTokens: totals.completionTokens,
+      totalTokens: totals.totalTokens,
+      reasoningTokens: totals.reasoningTokens,
+      cachedInputTokens: totals.cachedInputTokens,
+      tokPerSec: computeTokPerSec(totals.completionTokens, totals.inferenceMs),
+      stepCount: this.steps.length,
+      steps: this.steps
+    };
+  }
+}
 
 export class AllProColorAdapter implements VendorAdapter {
   readonly vendorId = "allprocolor" as const;
@@ -165,6 +302,7 @@ export class AllProColorAdapter implements VendorAdapter {
     let lastError: string | undefined;
     let blockedReason: string | undefined;
     let attemptsMade = 0;
+    let lastPerformance: LlmPerformanceSummary | undefined;
 
     for (let attempt = 1; attempt <= retryPolicy.maxAttempts; attempt += 1) {
       attemptsMade = attempt;
@@ -172,10 +310,24 @@ export class AllProColorAdapter implements VendorAdapter {
       let session: StagehandSession | undefined;
       let currentStep = "initialize_session";
       const progress = createProgressReporter(this.vendorId, attempt, retryPolicy.maxAttempts);
+      const perfCollector = new VendorPerfCollector();
+      activePerfCollector = perfCollector;
       progress.pending(0, `Starting attempt ${attempt}/${retryPolicy.maxAttempts}`);
+
+      const runTrackedStagehandStep = async <T>(label: string, task: () => Promise<T>): Promise<T> => {
+        const before = await readSessionMetrics(session);
+        const capture = perfCollector.startStep(before);
+        const result = await task();
+        const after = await readSessionMetrics(session);
+        perfCollector.recordStagehandStep(label, capture, after);
+        return result;
+      };
+
+      const formatPerfSuffix = (): string => ` | ${perfCollector.formatLatestStepMetrics()}`;
 
       try {
         progress.loading(5, "Launching browser session");
+        const launchCapture = perfCollector.startStep(undefined);
         session = await runWithRealtimeStatus({
           progress,
           percent: 5,
@@ -186,104 +338,123 @@ export class AllProColorAdapter implements VendorAdapter {
         if (!session) {
           throw new Error("Failed to initialize browser session");
         }
+        perfCollector.recordStagehandStep(
+          "launch browser session",
+          launchCapture,
+          await readSessionMetrics(session)
+        );
         const activeSession: StagehandSession = session;
-        progress.done(10, "Browser session ready");
+        progress.done(10, `Browser session ready${formatPerfSuffix()}`);
 
         const productIntent = getProductIntent(request);
         const navigationNotes: string[] = [];
 
         currentStep = "open_homepage";
         progress.loading(15, "Opening allprocolor homepage");
-        await runWithRealtimeStatus({
-          progress,
-          percent: 15,
-          label: "Opening allprocolor homepage",
-          heartbeatDetail: "waiting for page load",
-          task: async () => {
-            await withTimeout(activeSession.page.goto("https://allprocolor.com/"), retryPolicy.stepTimeoutMs, "Open homepage");
-            await dismissLoginPromptIfPresent(activeSession, retryPolicy.stepTimeoutMs, navigationNotes);
-          }
-        });
-        progress.done(20, "Homepage loaded");
+        await runTrackedStagehandStep("open homepage", () =>
+          runWithRealtimeStatus({
+            progress,
+            percent: 15,
+            label: "Opening allprocolor homepage",
+            heartbeatDetail: "waiting for page load",
+            task: async () => {
+              await withTimeout(activeSession.page.goto("https://allprocolor.com/"), retryPolicy.stepTimeoutMs, "Open homepage");
+              await dismissLoginPromptIfPresent(activeSession, retryPolicy.stepTimeoutMs, navigationNotes);
+            }
+          })
+        );
+        progress.done(20, `Homepage loaded${formatPerfSuffix()}`);
 
         currentStep = "navigate_to_product_configurator";
         progress.loading(30, `Navigating to ${productIntent.productName} configurator`);
-        await runWithRealtimeStatus({
-          progress,
-          percent: 30,
-          label: `Navigating to ${productIntent.productName} configurator`,
-          heartbeatDetail: "awaiting AI route selection and browser navigation",
-          task: () =>
-            navigateToConfiguratorWithAiRouting(
-              activeSession,
-              request,
-              productIntent,
-              retryPolicy.stepTimeoutMs,
-              navigationNotes
-            )
-        });
-        progress.done(45, "Reached target configurator surface");
+        await runTrackedStagehandStep(`navigate to ${productIntent.productName} configurator`, () =>
+          runWithRealtimeStatus({
+            progress,
+            percent: 30,
+            label: `Navigating to ${productIntent.productName} configurator`,
+            heartbeatDetail: "awaiting AI route selection and browser navigation",
+            task: () =>
+              navigateToConfiguratorWithAiRouting(
+                activeSession,
+                request,
+                productIntent,
+                retryPolicy.stepTimeoutMs,
+                navigationNotes
+              )
+          })
+        );
+        progress.done(45, `Reached target configurator surface${formatPerfSuffix()}`);
 
         currentStep = "configure_product_options";
         currentStep = "extract_quote_details";
         const extractionNotes: string[] = [];
         progress.loading(55, "Configuring options and waiting for pricing");
-        const extracted = await runWithRealtimeStatus({
-          progress,
-          percent: 55,
-          label: "Configuring options and waiting for pricing",
-          heartbeatDetail: "awaiting AI option selection and price refresh",
-          task: () =>
-            configureAndExtractQuote(
-              activeSession,
-              productIntent,
-              request,
-              retryPolicy.stepTimeoutMs,
-              extractionNotes,
-              credentials,
-              (step, total, message) => {
-                const base = 55;
-                const span = 30;
-                const percent = Math.min(85, base + Math.floor((step / total) * span));
-                progress.loading(percent, `${message} (${step}/${total})`);
-              }
-            )
-        });
-        progress.done(86, "Quote extraction complete");
+        const extracted = await runTrackedStagehandStep("configure product options", () =>
+          runWithRealtimeStatus({
+            progress,
+            percent: 55,
+            label: "Configuring options and waiting for pricing",
+            heartbeatDetail: "awaiting AI option selection and price refresh",
+            task: () =>
+              configureAndExtractQuote(
+                activeSession,
+                productIntent,
+                request,
+                retryPolicy.stepTimeoutMs,
+                extractionNotes,
+                credentials,
+                (step, total, message) => {
+                  const base = 55;
+                  const span = 30;
+                  const percent = Math.min(85, base + Math.floor((step / total) * span));
+                  progress.loading(percent, `${message} (${step}/${total})${formatPerfSuffix()}`);
+                }
+              )
+          })
+        );
+        progress.done(86, `Quote extraction complete${formatPerfSuffix()}`);
 
         progress.loading(90, "Validating extracted quote");
-        const pageTitle = await runWithRealtimeStatus({
-          progress,
-          percent: 90,
-          label: "Reading page title",
-          heartbeatDetail: "waiting for browser response",
-          task: () => activeSession.page.title()
-        });
+        const pageTitle = await runTrackedStagehandStep("read page title", () =>
+          runWithRealtimeStatus({
+            progress,
+            percent: 90,
+            label: "Reading page title",
+            heartbeatDetail: "waiting for browser response",
+            task: () => activeSession.page.title()
+          })
+        );
         const pageUrl = activeSession.page.url();
-        const pageHtml = await runWithRealtimeStatus({
-          progress,
-          percent: 90,
-          label: "Capturing page content",
-          heartbeatDetail: "waiting for DOM snapshot",
-          task: () => activeSession.page.content()
-        });
-        const heuristicProductMatch = await runWithRealtimeStatus({
-          progress,
-          percent: 92,
-          label: "Validating target product",
-          heartbeatDetail: "checking deterministic page signals",
-          task: () => assessRequestedProductMatchHeuristic(activeSession, productIntent)
-        });
+        const pageHtml = await runTrackedStagehandStep("capture page content", () =>
+          runWithRealtimeStatus({
+            progress,
+            percent: 90,
+            label: "Capturing page content",
+            heartbeatDetail: "waiting for DOM snapshot",
+            task: () => activeSession.page.content()
+          })
+        );
+        const heuristicProductMatch = await runTrackedStagehandStep("validate target product (heuristic)", () =>
+          runWithRealtimeStatus({
+            progress,
+            percent: 92,
+            label: "Validating target product",
+            heartbeatDetail: "checking deterministic page signals",
+            task: () => assessRequestedProductMatchHeuristic(activeSession, productIntent)
+          })
+        );
 
         let productMatch = heuristicProductMatch;
         if (!heuristicProductMatch.matches) {
-          const aiMatch = await runWithRealtimeStatus({
-            progress,
-            percent: 93,
-            label: "Validating target product with AI",
-            heartbeatDetail: "awaiting AI validation",
-            task: () => assessRequestedProductMatch(activeSession, productIntent)
-          }).catch((error) => {
+          const aiMatch = await runTrackedStagehandStep("validate target product (AI)", () =>
+            runWithRealtimeStatus({
+              progress,
+              percent: 93,
+              label: "Validating target product with AI",
+              heartbeatDetail: "awaiting AI validation",
+              task: () => assessRequestedProductMatch(activeSession, productIntent)
+            })
+          ).catch((error) => {
             navigationNotes.push(`AI product validation failed: ${asErrorMessage(error)}`);
             return undefined;
           });
@@ -330,6 +501,7 @@ export class AllProColorAdapter implements VendorAdapter {
             raw,
             blockedReason
           });
+          result.performance = perfCollector.buildSummary();
           result.artifacts.rawPath = rawPath;
           return result;
         }
@@ -394,6 +566,7 @@ export class AllProColorAdapter implements VendorAdapter {
           shipping: shippingText,
           confidence,
           notes,
+          performance: perfCollector.buildSummary(),
           startedAtIso,
           finishedAtIso: new Date().toISOString(),
           attemptCount: attempt,
@@ -418,7 +591,10 @@ export class AllProColorAdapter implements VendorAdapter {
         const resultPath = path.join(vendorRunDir, "result.json");
         result.artifacts.resultPath = resultPath;
         await writeJson(resultPath, result);
-        progress.done(100, result.status === "success" ? "Quote succeeded" : "Quote failed");
+        progress.done(
+          100,
+          `${result.status === "success" ? "Quote succeeded" : "Quote failed"}${formatPerfSuffix()}`
+        );
         return result;
       } catch (error) {
         const message = asErrorMessage(error);
@@ -453,6 +629,8 @@ export class AllProColorAdapter implements VendorAdapter {
           await sleep(retryPolicy.delayMs);
         }
       } finally {
+        lastPerformance = perfCollector.buildSummary();
+        activePerfCollector = undefined;
         if (session) {
           await session.close().catch(() => undefined);
         }
@@ -471,6 +649,7 @@ export class AllProColorAdapter implements VendorAdapter {
       });
       const resultPath = path.join(vendorRunDir, "result.json");
       blocked.artifacts.resultPath = resultPath;
+      blocked.performance = lastPerformance;
       await writeJson(resultPath, blocked);
       return blocked;
     }
@@ -484,6 +663,7 @@ export class AllProColorAdapter implements VendorAdapter {
       startedAtIso,
       finishedAtIso: new Date().toISOString(),
       attemptCount: attemptsMade || retryPolicy.maxAttempts,
+      performance: lastPerformance,
       artifacts: {
         runDir
       }
@@ -546,6 +726,58 @@ async function runWithRealtimeStatus<T>(args: {
     clearInterval(interval);
     args.progress.clearTransientLine();
   }
+}
+
+async function readSessionMetrics(session: StagehandSession | undefined): Promise<StagehandMetricsSnapshot | undefined> {
+  if (!session) {
+    return undefined;
+  }
+  return session.metrics().catch(() => undefined);
+}
+
+function diffStagehandMetrics(
+  before: StagehandMetricsSnapshot | undefined,
+  after: StagehandMetricsSnapshot | undefined
+): StagehandUsageDelta {
+  if (!before || !after) {
+    return {
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      reasoningTokens: 0,
+      cachedInputTokens: 0,
+      inferenceMs: 0
+    };
+  }
+
+  const promptTokens = clampDelta(after.totalPromptTokens - before.totalPromptTokens);
+  const completionTokens = clampDelta(after.totalCompletionTokens - before.totalCompletionTokens);
+  const reasoningTokens = clampDelta(after.totalReasoningTokens - before.totalReasoningTokens);
+  const cachedInputTokens = clampDelta(after.totalCachedInputTokens - before.totalCachedInputTokens);
+  const inferenceMs = clampDelta(after.totalInferenceTimeMs - before.totalInferenceTimeMs);
+
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens: promptTokens + completionTokens,
+    reasoningTokens,
+    cachedInputTokens,
+    inferenceMs
+  };
+}
+
+function computeTokPerSec(outputTokens: number, timeMs: number): number | undefined {
+  if (outputTokens <= 0 || timeMs <= 0) {
+    return undefined;
+  }
+  return outputTokens / (timeMs / 1000);
+}
+
+function clampDelta(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return value;
 }
 
 function normalizeHeartbeatMs(value: string | undefined): number {
@@ -1100,6 +1332,7 @@ async function chooseBestProductCandidateWithAi(
   }
 
   const decision = await callLlmJsonSchema<AiRoutingChoice>({
+    metricLabel: "routing.choose_best_candidate",
     prompt: [
       "You are the product router for a print-quote automation system.",
       `Requested product type: ${intent.productType}`,
@@ -1148,6 +1381,7 @@ async function verifyRoutedProductCandidateWithAi(
   candidate: ProductCandidate
 ): Promise<AiRoutingVerification> {
   return callLlmJsonSchema<AiRoutingVerification>({
+    metricLabel: "routing.verify_candidate",
     prompt: [
       "Validate whether this selected product URL matches the requested user intent.",
       `Requested product type: ${intent.productType}`,
@@ -2812,6 +3046,7 @@ async function analyzeQuoteProgress(
   }, { mode: contextMode });
 
   return callLlmJsonSchema<QuoteProgressState>({
+    metricLabel: "config.analyze_progress",
     prompt: [
       "You are controlling a print quote configurator workflow.",
       `Target category: ${intent.categoryName}`,
@@ -2881,6 +3116,7 @@ async function assessRequestedConfigMatch(
   const pageText = await session.page.evaluate(() => (document.body?.innerText ?? "").replace(/\s+/g, " ").trim());
 
   return callLlmJsonSchema<RequestedConfigMatch>({
+    metricLabel: "config.assess_match",
     prompt: [
       "Determine whether the currently displayed priced configuration matches the requested quote configuration.",
       `Requested: productType=${request.productType}, productQuery=${request.productQuery ?? "n/a"}, options=${formatRequestedOptionSummary(request)}.`,
@@ -2913,6 +3149,7 @@ async function isLikelyOnConfiguratorSurface(session: StagehandSession): Promise
   const pageText = await session.page.evaluate(() => (document.body?.innerText ?? "").replace(/\s+/g, " ").trim());
 
   const assessment = await callLlmJsonSchema<{ isConfigurator: boolean }>({
+    metricLabel: "surface.is_configurator",
     prompt: [
       "Decide whether current page looks like a product configurator page.",
       `URL: ${url}`,
@@ -3102,6 +3339,7 @@ async function extractQuoteFromPageTextWithLlm(
   ].join("\n");
 
   return callLlmJsonSchema<ExtractedQuote>({
+    metricLabel: "extract.quote_from_text",
     prompt,
     schema: {
       type: "object",
@@ -3137,6 +3375,7 @@ async function assessRequestedProductMatch(
   const pageText = await session.page.evaluate(() => (document.body?.innerText ?? "").replace(/\s+/g, " ").trim());
 
   return callLlmJsonSchema<{ matches: boolean; detectedProduct: string; evidence: string }>({
+    metricLabel: "product.assess_match",
     prompt: [
       `Target product should be ${intent.productName} under ${intent.categoryName}.`,
       `User product query: ${intent.query}.`,
@@ -3163,11 +3402,14 @@ async function assessRequestedProductMatch(
 async function callLlmJsonSchema<T>(args: {
   prompt: string;
   schema: Record<string, unknown>;
+  metricLabel?: string;
 }): Promise<T> {
   const stagehandProvider = resolveConfiguredStagehandProvider();
   const { apiKey, baseURL: baseUrl } = resolveStagehandProviderConfig(stagehandProvider);
   const configuredModel = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
   const model = stripOpenAiPrefix(configuredModel);
+
+  const startedAtMs = Date.now();
 
   const response = await fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
@@ -3193,6 +3435,7 @@ async function callLlmJsonSchema<T>(args: {
       }
     })
   });
+  const ttftMs = Date.now() - startedAtMs;
 
   if (!response.ok) {
     const body = await response.text();
@@ -3207,7 +3450,15 @@ async function callLlmJsonSchema<T>(args: {
         content?: string | Array<{ type?: string; text?: string }>;
       };
     }>;
+    usage?: Record<string, unknown>;
   };
+
+  activePerfCollector?.recordDirectApiStep({
+    label: args.metricLabel ?? "allprocolor.schema.json",
+    wallMs: Math.max(0, Date.now() - startedAtMs),
+    ttftMs,
+    usage: parseDirectApiUsage(payload.usage)
+  });
 
   const messageContent = payload.choices?.[0]?.message?.content;
   const text =
@@ -3253,6 +3504,46 @@ function extractJsonFromResponseText(value: string): string | undefined {
 
   const objectMatch = candidate.match(/\{[\s\S]*\}/);
   return objectMatch ? objectMatch[0] : undefined;
+}
+
+function parseDirectApiUsage(usage: Record<string, unknown> | undefined): DirectApiUsage {
+  const promptTokens =
+    numberFromUnknown(usage?.prompt_tokens) ||
+    numberFromUnknown(usage?.input_tokens) ||
+    numberFromUnknown(usage?.promptTokens) ||
+    numberFromUnknown(usage?.inputTokens);
+  const completionTokens =
+    numberFromUnknown(usage?.completion_tokens) ||
+    numberFromUnknown(usage?.output_tokens) ||
+    numberFromUnknown(usage?.completionTokens) ||
+    numberFromUnknown(usage?.outputTokens);
+  const totalTokens =
+    numberFromUnknown(usage?.total_tokens) ||
+    (promptTokens > 0 || completionTokens > 0 ? promptTokens + completionTokens : 0);
+
+  const completionDetails =
+    usage && typeof usage.completion_tokens_details === "object"
+      ? (usage.completion_tokens_details as Record<string, unknown>)
+      : undefined;
+  const promptDetails =
+    usage && typeof usage.prompt_tokens_details === "object"
+      ? (usage.prompt_tokens_details as Record<string, unknown>)
+      : undefined;
+
+  const reasoningTokens = numberFromUnknown(completionDetails?.reasoning_tokens);
+  const cachedInputTokens = numberFromUnknown(promptDetails?.cached_tokens);
+
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    reasoningTokens,
+    cachedInputTokens
+  };
+}
+
+function numberFromUnknown(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 function stripOpenAiPrefix(model: string): string {

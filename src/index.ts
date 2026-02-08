@@ -8,7 +8,7 @@ import {
   resolveConfiguredStagehandProvider
 } from "./llm/provider.js";
 import { runQuoteRequest } from "./orchestrator.js";
-import type { QuoteMatchMode, QuoteRequest, StagehandProvider } from "./types.js";
+import type { QuoteMatchMode, QuoteRequest, QuoteResult, StagehandProvider } from "./types.js";
 import { makeRunId } from "./utils.js";
 
 async function main(): Promise<void> {
@@ -83,9 +83,10 @@ async function main(): Promise<void> {
     const turn = result.turnaround ?? "-";
     const conf = result.confidence.toFixed(2);
     const reason = truncateForTerminal(result.blockedReason ?? result.errorMessage ?? "", 120);
+    const perf = formatPerfSummary(result);
 
     process.stdout.write(
-      `${result.vendorId.padEnd(10)} | ${status.padEnd(7)} | price: ${truncateForTerminal(price, 20).padEnd(20)} | turnaround: ${truncateForTerminal(turn, 24).padEnd(24)} | confidence: ${conf}${reason ? ` | reason: ${reason}` : ""}\n`
+      `${result.vendorId.padEnd(10)} | ${status.padEnd(7)} | price: ${truncateForTerminal(price, 20).padEnd(20)} | turnaround: ${truncateForTerminal(turn, 24).padEnd(24)} | confidence: ${conf}${perf ? ` | ${perf}` : ""}${reason ? ` | reason: ${reason}` : ""}\n`
     );
   }
 
@@ -400,6 +401,25 @@ function truncateForTerminal(value: string, max: number): string {
     return value;
   }
   return `${value.slice(0, max - 3)}...`;
+}
+
+function formatPerfSummary(result: QuoteResult): string | undefined {
+  const perf = result.performance;
+  if (!perf) {
+    return undefined;
+  }
+
+  const tokPerSec = typeof perf.tokPerSec === "number" && Number.isFinite(perf.tokPerSec)
+    ? perf.tokPerSec.toFixed(1)
+    : "n/a";
+  const ttft = typeof perf.ttftAvgMs === "number" && Number.isFinite(perf.ttftAvgMs)
+    ? `${Math.round(perf.ttftAvgMs)}ms`
+    : "n/a";
+  const inOut = `${Number(perf.promptTokens ?? 0).toLocaleString("en-US")}/${Number(perf.completionTokens ?? 0).toLocaleString("en-US")}`;
+  const wallMs = Number(perf.wallMs ?? 0);
+  const infMs = Number(perf.inferenceMs ?? 0);
+
+  return `perf: tok/s ${tokPerSec} | ttft ${ttft} | in/out ${inOut} | inf ${Math.round(infMs)}ms | wall ${Math.round(wallMs)}ms`;
 }
 
 main().catch((error: unknown) => {

@@ -84,6 +84,38 @@ export type VendorId = "allprocolor" | "sinalite";
 
 export type QuoteStatus = "success" | "failed" | "blocked";
 
+export type LlmPerfSource = "stagehand" | "direct_api" | "mixed";
+
+export interface LlmStepMetrics {
+  step: string;
+  source: LlmPerfSource;
+  wallMs: number;
+  inferenceMs: number;
+  ttftMs?: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  reasoningTokens: number;
+  cachedInputTokens: number;
+  tokPerSec?: number;
+}
+
+export interface LlmPerformanceSummary {
+  source: LlmPerfSource;
+  wallMs: number;
+  inferenceMs: number;
+  ttftAvgMs?: number;
+  ttftSamples: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  reasoningTokens: number;
+  cachedInputTokens: number;
+  tokPerSec?: number;
+  stepCount: number;
+  steps: LlmStepMetrics[];
+}
+
 export interface VendorQuoteRaw {
   vendorId: VendorId;
   capturedAtIso: string;
@@ -102,6 +134,7 @@ export interface QuoteResult {
   shipping?: string;
   confidence: number;
   notes: string[];
+  performance?: LlmPerformanceSummary;
   blockedReason?: string;
   errorMessage?: string;
   startedAtIso: string;
