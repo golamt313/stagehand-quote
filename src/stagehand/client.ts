@@ -1,4 +1,8 @@
 import { asErrorMessage } from "../utils.js";
+import {
+  resolveConfiguredStagehandProvider,
+  resolveStagehandProviderConfig
+} from "../llm/provider.js";
 
 export interface StagehandPageLike {
   goto(url: string): Promise<void>;
@@ -46,10 +50,8 @@ interface StagehandCallOptions {
 }
 
 export async function createStagehandSession(): Promise<StagehandSession> {
-  const apiKey = process.env.NANO_GPT_API_KEY ?? process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    throw new Error("Set NANO_GPT_API_KEY (or OPENAI_API_KEY) for Stagehand AI actions");
-  }
+  const stagehandProvider = resolveConfiguredStagehandProvider();
+  const { apiKey, baseURL } = resolveStagehandProviderConfig(stagehandProvider);
 
   let Stagehand: StagehandCtor;
   try {
@@ -62,7 +64,6 @@ export async function createStagehandSession(): Promise<StagehandSession> {
   const requestedModelName = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
   const fallbackRequestedModelName =
     process.env.STAGEHAND_JSON_FALLBACK_MODEL ?? requestedModelName;
-  const baseURL = process.env.NANO_GPT_BASE_URL ?? "https://nano-gpt.com/api/v1";
   const modelName = normalizeModelNameForOpenAICompatible(requestedModelName);
   const fallbackModelName = normalizeModelNameForOpenAICompatible(fallbackRequestedModelName);
   const verbose = normalizeVerboseLevel(process.env.STAGEHAND_VERBOSE);

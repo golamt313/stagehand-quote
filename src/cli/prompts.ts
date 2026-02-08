@@ -1,6 +1,11 @@
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { config } from "../config.js";
+import {
+  hasStagehandProviderCredentials,
+  resolveConfiguredStagehandProvider,
+  resolveStagehandProviderConfig
+} from "../llm/provider.js";
 import { discoverUnifiedOptions } from "../orchestrator.js";
 import { ProductType, QuoteMatchMode, QuoteRequest, UnifiedOptionField, VendorId } from "../types.js";
 import { makeRunId } from "../utils.js";
@@ -334,14 +339,15 @@ function isMeaningfulProductQuery(value: string | undefined): boolean {
 async function parseNaturalLanguageQuoteWithLlm(
   inputText: string
 ): Promise<Partial<NormalizedNaturalQuote> | undefined> {
-  const apiKey = process.env.NANO_GPT_API_KEY ?? process.env.OPENAI_API_KEY;
-  if (!apiKey) {
+  const stagehandProvider = resolveConfiguredStagehandProvider();
+  if (!hasStagehandProviderCredentials(stagehandProvider)) {
     return undefined;
   }
 
-  const baseUrl = process.env.NANO_GPT_BASE_URL ?? "https://nano-gpt.com/api/v1";
+  const { apiKey, baseURL: baseUrl } = resolveStagehandProviderConfig(stagehandProvider);
+
   const configuredModel = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
-  const model = configuredModel.startsWith("openai/") ? configuredModel.slice("openai/".length) : configuredModel;
+  const model = stripOpenAiPrefix(configuredModel);
 
   const schema = {
     type: "object",
@@ -363,7 +369,7 @@ async function parseNaturalLanguageQuoteWithLlm(
     additionalProperties: false
   };
 
-  const response = await fetch(`${baseUrl}/responses`, {
+  const response = await fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -371,16 +377,22 @@ async function parseNaturalLanguageQuoteWithLlm(
     },
     body: JSON.stringify({
       model,
-      input: [
-        "Normalize this print quote request into structured fields.",
-        "Extract product name/type, quantity, size, stock, color spec, finish, turnaround, and postal code when present.",
-        "If a field is not stated, return null.",
-        `User input: ${inputText}`
-      ].join("\n"),
-      text: {
-        format: {
-          type: "json_schema",
+      messages: [
+        {
+          role: "user",
+          content: [
+            "Normalize this print quote request into structured fields.",
+            "Extract product name/type, quantity, size, stock, color spec, finish, turnaround, and postal code when present.",
+            "If a field is not stated, return null.",
+            `User input: ${inputText}`
+          ].join("\n")
+        }
+      ],
+      response_format: {
+        type: "json_schema",
+        json_schema: {
           name: "normalized_quote",
+          strict: true,
           schema
         }
       }
@@ -392,17 +404,24 @@ async function parseNaturalLanguageQuoteWithLlm(
   }
 
   const payload = (await response.json()) as {
-    output?: Array<{
-      content?: Array<{ type?: string; text?: string }>;
+    choices?: Array<{
+      message?: {
+        content?: string;
+      };
     }>;
   };
 
-  const text = payload.output?.[0]?.content?.find((item) => item.type === "output_text")?.text;
+  const text = payload.choices?.[0]?.message?.content;
   if (!text) {
     return undefined;
   }
 
-  const parsed = JSON.parse(text) as {
+  const normalizedJsonText = extractJsonFromResponseText(text);
+  if (!normalizedJsonText) {
+    return undefined;
+  }
+
+  const parsed = JSON.parse(normalizedJsonText) as {
     productQuery?: string;
     productType?: ProductType;
     quantity?: number | null;
@@ -425,6 +444,30 @@ async function parseNaturalLanguageQuoteWithLlm(
     turnaround: parsed.turnaround ?? undefined,
     postalCode: parsed.postalCode ?? undefined
   };
+}
+
+function extractJsonFromResponseText(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  if (candidate.startsWith("{") && candidate.endsWith("}")) {
+    return candidate;
+  }
+
+  const objectMatch = candidate.match(/\{[\s\S]*\}/);
+  return objectMatch ? objectMatch[0] : undefined;
+}
+
+function stripOpenAiPrefix(modelName: string): string {
+  const trimmed = modelName.trim();
+  if (trimmed.startsWith("openai/")) {
+    return trimmed.slice("openai/".length);
+  }
+  return trimmed;
 }
 
 function parseNaturalLanguageQuoteWithRegex(inputText: string): Partial<NormalizedNaturalQuote> {

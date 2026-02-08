@@ -1,5 +1,9 @@
 import path from "node:path";
 import { inferBlockedReason, isAntiBotText } from "../antiBot.js";
+import {
+  resolveConfiguredStagehandProvider,
+  resolveStagehandProviderConfig
+} from "../llm/provider.js";
 import { createStagehandSession } from "../stagehand/client.js";
 import type { StagehandSession } from "../stagehand/client.js";
 import {
@@ -1095,7 +1099,7 @@ async function chooseBestProductCandidateWithAi(
     return undefined;
   }
 
-  const decision = await callNanoGptJsonSchema<AiRoutingChoice>({
+  const decision = await callLlmJsonSchema<AiRoutingChoice>({
     prompt: [
       "You are the product router for a print-quote automation system.",
       `Requested product type: ${intent.productType}`,
@@ -1143,7 +1147,7 @@ async function verifyRoutedProductCandidateWithAi(
   intent: ProductIntent,
   candidate: ProductCandidate
 ): Promise<AiRoutingVerification> {
-  return callNanoGptJsonSchema<AiRoutingVerification>({
+  return callLlmJsonSchema<AiRoutingVerification>({
     prompt: [
       "Validate whether this selected product URL matches the requested user intent.",
       `Requested product type: ${intent.productType}`,
@@ -2706,7 +2710,7 @@ async function analyzeQuoteProgress(
     };
   }, { mode: contextMode });
 
-  return callNanoGptJsonSchema<QuoteProgressState>({
+  return callLlmJsonSchema<QuoteProgressState>({
     prompt: [
       "You are controlling a print quote configurator workflow.",
       `Target category: ${intent.categoryName}`,
@@ -2775,7 +2779,7 @@ async function assessRequestedConfigMatch(
   const pageTitle = await session.page.title().catch(() => "");
   const pageText = await session.page.evaluate(() => (document.body?.innerText ?? "").replace(/\s+/g, " ").trim());
 
-  return callNanoGptJsonSchema<RequestedConfigMatch>({
+  return callLlmJsonSchema<RequestedConfigMatch>({
     prompt: [
       "Determine whether the currently displayed priced configuration matches the requested quote configuration.",
       `Requested: productType=${request.productType}, productQuery=${request.productQuery ?? "n/a"}, options=${formatRequestedOptionSummary(request)}.`,
@@ -2807,7 +2811,7 @@ async function isLikelyOnConfiguratorSurface(session: StagehandSession): Promise
   const title = await session.page.title().catch(() => "");
   const pageText = await session.page.evaluate(() => (document.body?.innerText ?? "").replace(/\s+/g, " ").trim());
 
-  const assessment = await callNanoGptJsonSchema<{ isConfigurator: boolean }>({
+  const assessment = await callLlmJsonSchema<{ isConfigurator: boolean }>({
     prompt: [
       "Decide whether current page looks like a product configurator page.",
       `URL: ${url}`,
@@ -2996,7 +3000,7 @@ async function extractQuoteFromPageTextWithLlm(
     pageText.slice(0, 20000)
   ].join("\n");
 
-  return callNanoGptJsonSchema<ExtractedQuote>({
+  return callLlmJsonSchema<ExtractedQuote>({
     prompt,
     schema: {
       type: "object",
@@ -3031,7 +3035,7 @@ async function assessRequestedProductMatch(
   const pageTitle = await session.page.title().catch(() => "");
   const pageText = await session.page.evaluate(() => (document.body?.innerText ?? "").replace(/\s+/g, " ").trim());
 
-  return callNanoGptJsonSchema<{ matches: boolean; detectedProduct: string; evidence: string }>({
+  return callLlmJsonSchema<{ matches: boolean; detectedProduct: string; evidence: string }>({
     prompt: [
       `Target product should be ${intent.productName} under ${intent.categoryName}.`,
       `User product query: ${intent.query}.`,
@@ -3055,20 +3059,16 @@ async function assessRequestedProductMatch(
   });
 }
 
-async function callNanoGptJsonSchema<T>(args: {
+async function callLlmJsonSchema<T>(args: {
   prompt: string;
   schema: Record<string, unknown>;
 }): Promise<T> {
-  const apiKey = process.env.NANO_GPT_API_KEY ?? process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    throw new Error("Missing NANO_GPT_API_KEY for external parsing fallback");
-  }
-
-  const baseUrl = process.env.NANO_GPT_BASE_URL ?? "https://nano-gpt.com/api/v1";
+  const stagehandProvider = resolveConfiguredStagehandProvider();
+  const { apiKey, baseURL: baseUrl } = resolveStagehandProviderConfig(stagehandProvider);
   const configuredModel = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
   const model = stripOpenAiPrefix(configuredModel);
 
-  const response = await fetch(`${baseUrl}/responses`, {
+  const response = await fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -3076,11 +3076,17 @@ async function callNanoGptJsonSchema<T>(args: {
     },
     body: JSON.stringify({
       model,
-      input: args.prompt,
-      text: {
-        format: {
-          type: "json_schema",
+      messages: [
+        {
+          role: "user",
+          content: args.prompt
+        }
+      ],
+      response_format: {
+        type: "json_schema",
+        json_schema: {
           name: "quote_extraction",
+          strict: true,
           schema: args.schema
         }
       }
@@ -3089,25 +3095,63 @@ async function callNanoGptJsonSchema<T>(args: {
 
   if (!response.ok) {
     const body = await response.text();
-    throw new Error(`Nano-gpt fallback request failed (${response.status}): ${body.slice(0, 400)}`);
+    throw new Error(
+      `${stagehandProvider} schema request failed (${response.status}): ${body.slice(0, 400)}`
+    );
   }
 
   const payload = (await response.json()) as {
-    output?: Array<{
-      content?: Array<{ type?: string; text?: string }>;
+    choices?: Array<{
+      message?: {
+        content?: string | Array<{ type?: string; text?: string }>;
+      };
     }>;
   };
 
-  const text = payload.output?.[0]?.content?.find((item) => item.type === "output_text")?.text ?? "";
+  const messageContent = payload.choices?.[0]?.message?.content;
+  const text =
+    typeof messageContent === "string"
+      ? messageContent
+      : Array.isArray(messageContent)
+        ? messageContent.map((item) => item.text ?? "").join("\n")
+        : "";
+
   if (!text) {
-    throw new Error("Nano-gpt fallback returned empty output_text");
+    throw new Error(`${stagehandProvider} schema request returned empty assistant content`);
   }
 
   try {
     return JSON.parse(text) as T;
   } catch (error) {
-    throw new Error(`Nano-gpt fallback returned non-JSON output: ${asErrorMessage(error)}`);
+    const extractedJson = extractJsonFromResponseText(text);
+    if (extractedJson) {
+      try {
+        return JSON.parse(extractedJson) as T;
+      } catch {
+        // Fall through to the final error.
+      }
+    }
+
+    throw new Error(
+      `${stagehandProvider} schema response returned non-JSON output: ${asErrorMessage(error)}`
+    );
   }
+}
+
+function extractJsonFromResponseText(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+  if (candidate.startsWith("{") && candidate.endsWith("}")) {
+    return candidate;
+  }
+
+  const objectMatch = candidate.match(/\{[\s\S]*\}/);
+  return objectMatch ? objectMatch[0] : undefined;
 }
 
 function stripOpenAiPrefix(model: string): string {

@@ -2,8 +2,12 @@ import "dotenv/config";
 import path from "node:path";
 import { config } from "./config.js";
 import { collectQuoteRequest, normalizeNaturalLanguageQuote } from "./cli/prompts.js";
+import {
+  parseStagehandProvider,
+  resolveConfiguredStagehandProvider
+} from "./llm/provider.js";
 import { runQuoteRequest } from "./orchestrator.js";
-import type { QuoteMatchMode, QuoteRequest } from "./types.js";
+import type { QuoteMatchMode, QuoteRequest, StagehandProvider } from "./types.js";
 import { makeRunId } from "./utils.js";
 
 async function main(): Promise<void> {
@@ -12,6 +16,12 @@ async function main(): Promise<void> {
   if (options.help) {
     printHelp();
     return;
+  }
+
+  const providerOverride = resolveProviderOverride(options);
+  if (providerOverride) {
+    process.env.STAGEHAND_PROVIDER = providerOverride;
+    process.stdout.write(`Using provider override: ${providerOverride}\n`);
   }
 
   const modelOverride = resolveModelOverride(options);
@@ -29,6 +39,12 @@ async function main(): Promise<void> {
     : options.defaultQuote
       ? buildDefaultQuoteRequest(modeOverride ?? defaultMatchMode)
       : await collectQuoteRequest(modeOverride);
+
+  const modelMetadata = resolveEffectiveModels();
+  request.stagehandProvider = modelMetadata.stagehandProvider;
+  request.stagehandModel = modelMetadata.stagehandModel;
+  request.stagehandJsonFallbackModel = modelMetadata.stagehandJsonFallbackModel;
+
   const report = await runQuoteRequest(request);
 
   process.stdout.write("\nQuote run complete\n");
@@ -54,10 +70,37 @@ async function main(): Promise<void> {
 
 interface CliOptions {
   defaultQuote: boolean;
+  provider?: StagehandProvider;
   model?: string;
   matchMode?: QuoteMatchMode;
   query?: string;
   help: boolean;
+}
+
+function resolveEffectiveModels(): {
+  stagehandProvider: StagehandProvider;
+  stagehandModel: string;
+  stagehandJsonFallbackModel: string;
+} {
+  const stagehandProvider = resolveConfiguredStagehandProvider();
+  const stagehandModel =
+    process.env.STAGEHAND_MODEL?.trim() || "openai/moonshotai/kimi-k2-instruct-0711";
+  const stagehandJsonFallbackModel =
+    process.env.STAGEHAND_JSON_FALLBACK_MODEL?.trim() || stagehandModel;
+
+  return {
+    stagehandProvider,
+    stagehandModel,
+    stagehandJsonFallbackModel
+  };
+}
+
+function parseProviderOrThrow(rawProvider: string, sourceFlag: string): StagehandProvider {
+  const parsed = parseStagehandProvider(rawProvider);
+  if (parsed) {
+    return parsed;
+  }
+  throw new Error(`Invalid ${sourceFlag} value: ${rawProvider}. Use 'nano-gpt' or 'synthetic.new'.`);
 }
 
 function normalizeMatchMode(value: string | undefined): QuoteMatchMode | undefined {
@@ -99,6 +142,19 @@ function resolveMatchModeOverride(options: CliOptions): QuoteMatchMode | undefin
   return undefined;
 }
 
+function resolveProviderOverride(options: CliOptions): StagehandProvider | undefined {
+  if (options.provider) {
+    return options.provider;
+  }
+
+  const npmConfigProvider = process.env.npm_config_provider?.trim();
+  if (npmConfigProvider && npmConfigProvider !== "true" && npmConfigProvider !== "false") {
+    return parseProviderOrThrow(npmConfigProvider, "npm_config_provider");
+  }
+
+  return undefined;
+}
+
 function resolveModelOverride(options: CliOptions): string | undefined {
   const cliModel = options.model?.trim();
   if (cliModel) {
@@ -123,7 +179,9 @@ function looksLikeModelId(value: string): boolean {
 
 function parseCliOptions(args: string[]): CliOptions {
   const npmQueryFlag = readNpmBooleanConfig("npm_config_query");
+  const npmQueryValue = readNpmStringConfig("npm_config_query");
   const npmModelFlag = readNpmBooleanConfig("npm_config_model");
+  const npmProviderFlag = readNpmBooleanConfig("npm_config_provider");
   const npmModeFlag = readNpmBooleanConfig("npm_config_mode");
   const npmStrictFlag = readNpmBooleanConfig("npm_config_strict");
   const npmPermissiveFlag = readNpmBooleanConfig("npm_config_permissive");
@@ -131,6 +189,7 @@ function parseCliOptions(args: string[]): CliOptions {
   const options: CliOptions = {
     defaultQuote: readNpmBooleanConfig("npm_config_default"),
     matchMode: npmStrictFlag ? "strict" : npmPermissiveFlag ? "permissive" : undefined,
+    query: npmQueryValue,
     help: false
   };
 
@@ -144,6 +203,17 @@ function parseCliOptions(args: string[]): CliOptions {
 
     if (arg === "--help" || arg === "-h") {
       options.help = true;
+      continue;
+    }
+
+    if (arg === "--provider" && args[idx + 1]) {
+      options.provider = parseProviderOrThrow(args[idx + 1], "--provider");
+      idx += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--provider=")) {
+      options.provider = parseProviderOrThrow(arg.slice("--provider=".length), "--provider");
       continue;
     }
 
@@ -212,6 +282,11 @@ function parseCliOptions(args: string[]): CliOptions {
       continue;
     }
 
+    if (!arg.startsWith("-") && !options.provider && npmProviderFlag) {
+      options.provider = parseProviderOrThrow(arg, "--provider");
+      continue;
+    }
+
     if (
       !arg.startsWith("-") &&
       !options.model &&
@@ -228,6 +303,20 @@ function parseCliOptions(args: string[]): CliOptions {
 function readNpmBooleanConfig(name: string): boolean {
   const raw = process.env[name]?.trim().toLowerCase();
   return raw === "true" || raw === "1";
+}
+
+function readNpmStringConfig(name: string): string | undefined {
+  const raw = process.env[name]?.trim();
+  if (!raw) {
+    return undefined;
+  }
+
+  const lower = raw.toLowerCase();
+  if (lower === "true" || lower === "false") {
+    return undefined;
+  }
+
+  return raw;
 }
 
 function buildDefaultQuoteRequest(matchMode: QuoteMatchMode): QuoteRequest {
@@ -270,6 +359,7 @@ function printHelp(): void {
   process.stdout.write("stagehand-quote options:\n");
   process.stdout.write("  --default            Run default quote without prompts\n");
   process.stdout.write("  --query <text>       Run a natural-language quote query\n");
+  process.stdout.write("  --provider <id>      nano-gpt | synthetic.new (default: nano-gpt)\n");
   process.stdout.write("  --mode <mode>        strict | permissive (default: strict)\n");
   process.stdout.write("  --strict             Shortcut for --mode strict\n");
   process.stdout.write("  --permissive         Shortcut for --mode permissive\n");
@@ -277,6 +367,7 @@ function printHelp(): void {
   process.stdout.write("  --help, -h           Show this help\n\n");
   process.stdout.write("Example:\n");
   process.stdout.write("  npm start -- --default --model moonshotai/kimi-k2-instruct-0711\n");
+  process.stdout.write("  npm start -- --provider synthetic.new --model my-model\n");
   process.stdout.write("  npm start --model minimax/minimax-m2.1\n");
 }
 

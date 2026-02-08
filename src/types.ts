@@ -9,6 +9,8 @@ export type ProductType =
 
 export type QuoteMatchMode = "strict" | "permissive";
 
+export type StagehandProvider = "nano-gpt" | "synthetic.new";
+
 export type VendorOptionControl = "select" | "radio" | "checkbox" | "text" | "number" | "unknown";
 
 export interface VendorOptionChoice {
@@ -60,6 +62,9 @@ export interface QuoteRequest {
   requestedAtIso: string;
   productType: ProductType;
   matchMode: QuoteMatchMode;
+  stagehandProvider?: StagehandProvider;
+  stagehandModel?: string;
+  stagehandJsonFallbackModel?: string;
   productQuery?: string;
   productUrl?: string;
   vendorProductUrls?: Partial<Record<VendorId, string>>;

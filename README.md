@@ -18,7 +18,7 @@ Local-first AI quote automation scaffold using Stagehand and TypeScript.
 npm install
 ```
 
-2. Set environment variables (copy `.env.example` to `.env` and fill in `NANO_GPT_API_KEY`).
+2. Set environment variables (copy `.env.example` to `.env` and fill in provider credentials).
 
 The app now auto-loads `.env` at startup.
 
@@ -37,9 +37,13 @@ Optional AllProColor credentials can be set if you want automatic login recovery
 
 If these are not set, the bot continues without login and routes back to product pages.
 
-Default LLM settings are preconfigured for nano-gpt OpenAI-compatible routing:
+Default LLM settings are preconfigured for nano-gpt (and can switch providers):
 
+- `STAGEHAND_PROVIDER=nano-gpt`
+- `NANO_GPT_API_KEY=...`
 - `NANO_GPT_BASE_URL=https://nano-gpt.com/api/v1`
+- `SYNTHETIC_NEW_API_KEY=...` (used when `STAGEHAND_PROVIDER=synthetic.new`)
+- `SYNTHETIC_NEW_BASE_URL=...` (used when `STAGEHAND_PROVIDER=synthetic.new`)
 - `STAGEHAND_MODEL=openai/moonshotai/kimi-k2-instruct-0711`
 - `STAGEHAND_JSON_FALLBACK_MODEL=openai/moonshotai/kimi-k2-instruct-0711` (optional compatibility fallback for Stagehand act/extract)
 
@@ -51,7 +55,9 @@ Terminal logging behavior:
 - Configure heartbeat interval for in-progress lines with `QUOTE_PROGRESS_HEARTBEAT_MS` (default `4000`).
 - Configure match policy with `QUOTE_MATCH_MODE` (`strict` by default, optional `permissive`).
 
-Model IDs can be passed as plain Nano-GPT IDs (for example `moonshotai/kimi-k2-instruct-0711` or `claude-haiku-4-5-20251001`) or with provider prefixes (for example `openai/...`, `anthropic/...`). The integration preserves known aiSDK provider prefixes (`openai`, `anthropic`, etc.); otherwise it normalizes to `openai/<model-id>` for Nano-GPT OpenAI-compatible routing.
+Model IDs can be passed as plain IDs (for example `moonshotai/kimi-k2-instruct-0711` or `claude-haiku-4-5-20251001`) or with provider prefixes (for example `openai/...`, `anthropic/...`).
+
+- For Stagehand transport compatibility, model IDs without a recognized provider prefix are normalized to `openai/<model-id>`.
 
 Note: structured extraction/analysis uses strict JSON schema responses. If Stagehand `act`/`extract` receives invalid JSON from a model, we automatically retry with `STAGEHAND_JSON_FALLBACK_MODEL`.
 
@@ -80,10 +86,16 @@ Run in permissive mode (accept closest available options when exact option is un
 npm start -- --query "brochure 1000 tri-fold 8.5x11" --mode permissive
 ```
 
-Override model per run by passing a nano-gpt model ID:
+Override model per run by passing a model ID:
 
 ```bash
 npm start -- --default --model moonshotai/kimi-k2-instruct-0711
+```
+
+Override provider per run:
+
+```bash
+npm start -- --provider synthetic.new --model my-model-id
 ```
 
 Equivalent order that also works:
@@ -112,7 +124,7 @@ You can also pass full provider-form model IDs:
 npm start -- --default --model openai/moonshotai/kimi-k2-instruct-0711
 ```
 
-Note: model IDs without a provider prefix are normalized to `openai/<model-id>` for Stagehand transport compatibility.
+Note: model IDs without a recognized provider prefix are normalized to `openai/<model-id>` for Stagehand transport compatibility.
 
 Interactive guided mode (`npm start`) supports these product prompt flows on AllProColor:
 
