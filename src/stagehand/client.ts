@@ -236,9 +236,11 @@ function isAiSdkProviderPrefixed(modelName: string): boolean {
   return new Set([
     "openai",
     "anthropic",
+    "cerebras",
     "google",
     "mistral",
     "groq",
+    "openrouter",
     "together",
     "deepseek",
     "xai",

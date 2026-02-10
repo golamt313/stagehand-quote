@@ -44,6 +44,10 @@ Default LLM settings are preconfigured for nano-gpt (and can switch providers):
 - `NANO_GPT_BASE_URL=https://nano-gpt.com/api/v1`
 - `SYNTHETIC_NEW_API_KEY=...` (used when `STAGEHAND_PROVIDER=synthetic.new`)
 - `SYNTHETIC_NEW_BASE_URL=...` (used when `STAGEHAND_PROVIDER=synthetic.new`)
+- `CEREBRAS_API_KEY=...` (used when `STAGEHAND_PROVIDER=cerebras`)
+- `CEREBRAS_BASE_URL=https://api.cerebras.ai/v1` (optional override when `STAGEHAND_PROVIDER=cerebras`)
+- `OPENROUTER_API_KEY=...` (used when `STAGEHAND_PROVIDER=openrouter`)
+- `OPENROUTER_BASE_URL=https://openrouter.ai/api/v1` (optional override when `STAGEHAND_PROVIDER=openrouter`)
 - `STAGEHAND_MODEL=openai/moonshotai/kimi-k2-instruct-0711`
 - `STAGEHAND_JSON_FALLBACK_MODEL=openai/moonshotai/kimi-k2-instruct-0711` (optional compatibility fallback for Stagehand act/extract)
 
@@ -86,7 +90,7 @@ Run in permissive mode (accept closest available options when exact option is un
 npm start -- --query "brochure 1000 tri-fold 8.5x11" --mode permissive
 ```
 
-In interactive terminals, strict-mode mismatches can trigger AI-generated clarification questions and a single automatic strict rerun after you answer them.
+In interactive terminals, strict-mode ambiguities can trigger AI-generated clarification questions and up to three automatic strict reruns after you answer them.
 
 Override model per run by passing a model ID:
 
@@ -98,6 +102,14 @@ Override provider per run:
 
 ```bash
 npm start -- --provider synthetic.new --model my-model-id
+```
+
+```bash
+npm start -- --provider cerebras --model llama-3.3-70b
+```
+
+```bash
+npm start -- --provider openrouter --model openai/gpt-4o-mini
 ```
 
 Equivalent order that also works:
@@ -127,6 +139,22 @@ npm start -- --default --model openai/moonshotai/kimi-k2-instruct-0711
 ```
 
 Note: model IDs without a recognized provider prefix are normalized to `openai/<model-id>` for Stagehand transport compatibility.
+
+Run product coverage sweeps (18 unique natural-language queries across popular print products):
+
+```bash
+npm run sweep:products
+```
+
+Useful sweep overrides:
+
+```bash
+COVERAGE_PROVIDER=nano-gpt COVERAGE_MODEL=openai/gpt-oss-120b COVERAGE_MODE=strict COVERAGE_DELAY_MS=5000 npm run sweep:products
+```
+
+```bash
+COVERAGE_LIMIT=6 npm run sweep:products
+```
 
 Interactive guided mode (`npm start`) supports these product prompt flows on AllProColor:
 

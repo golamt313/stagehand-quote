@@ -9,6 +9,25 @@ import type { QuoteRequest, QuoteResult, RunReport } from "../types.js";
 import { asErrorMessage } from "../utils.js";
 
 const STRICT_MISMATCH_PATTERN = /strict mode requires exact requested configuration match/i;
+const CLARIFICATION_ERROR_PATTERNS = [
+  STRICT_MISMATCH_PATTERN,
+  /could not extract numeric pricing/i,
+  /unable to verify/i,
+  /configuration mismatch/i,
+  /non-target product context/i,
+  /invalid turnaround/i,
+  /invalid coating/i,
+  /could not parse/i
+];
+const CLARIFICATION_NOTE_PATTERNS = [
+  /not found/i,
+  /please call/i,
+  /price_not_displayed/i,
+  /invalid turnaround/i,
+  /invalid coating/i,
+  /strict mode/i,
+  /configuration mismatch/i
+];
 const MAX_CLARIFICATION_QUESTIONS = 3;
 
 const CLARIFICATION_KEYS = [
@@ -64,26 +83,26 @@ export async function collectStrictClarificationRetryRequest(
     return undefined;
   }
 
-  const strictFailures = findStrictMismatchFailures(report.results);
-  if (strictFailures.length === 0) {
+  const clarificationFailures = findClarificationCandidateFailures(report.results);
+  if (clarificationFailures.length === 0) {
     return undefined;
   }
 
-  const aiPlan = await buildAiClarificationPlan(request, strictFailures).catch((error) => {
+  const aiPlan = await buildAiClarificationPlan(request, clarificationFailures).catch((error) => {
     output.write(`AI clarification planner unavailable: ${asErrorMessage(error)}\n`);
     return undefined;
   });
   const plan = aiPlan && aiPlan.questions.length > 0
     ? aiPlan
-    : buildFallbackClarificationPlan(request, strictFailures);
+    : buildFallbackClarificationPlan(request, clarificationFailures);
 
   if (plan.questions.length === 0) {
     return undefined;
   }
 
-  output.write("\nStrict mode mismatch detected.\n");
+  output.write("\nConfiguration ambiguity detected.\n");
   output.write(`${plan.summary}\n`);
-  output.write("Answer clarifications below and I will rerun once in strict mode.\n");
+  output.write("Answer clarifications below and I will rerun in strict mode.\n");
 
   const rl = createInterface({ input, output });
   const answers: ClarificationAnswer[] = [];
@@ -114,22 +133,29 @@ export async function collectStrictClarificationRetryRequest(
     askedCount: plan.questions.length,
     answeredCount: answers.length,
     summary: plan.summary,
-    failingVendors: strictFailures.map((result) => result.vendorId)
+    failingVendors: clarificationFailures.map((result) => result.vendorId)
   };
 }
 
-function findStrictMismatchFailures(results: QuoteResult[]): QuoteResult[] {
+function findClarificationCandidateFailures(results: QuoteResult[]): QuoteResult[] {
   return results.filter((result) => {
     if (result.status !== "failed") {
       return false;
     }
-    return STRICT_MISMATCH_PATTERN.test(result.errorMessage ?? "");
+
+    const errorText = result.errorMessage ?? "";
+    if (CLARIFICATION_ERROR_PATTERNS.some((pattern) => pattern.test(errorText))) {
+      return true;
+    }
+
+    const noteText = result.notes.join("\n");
+    return CLARIFICATION_NOTE_PATTERNS.some((pattern) => pattern.test(noteText));
   });
 }
 
 async function buildAiClarificationPlan(
   request: QuoteRequest,
-  strictFailures: QuoteResult[]
+  clarificationFailures: QuoteResult[]
 ): Promise<ClarificationPlan | undefined> {
   const stagehandProvider = resolveConfiguredStagehandProvider();
   if (!hasStagehandProviderCredentials(stagehandProvider)) {
@@ -138,7 +164,8 @@ async function buildAiClarificationPlan(
 
   const { apiKey, baseURL } = resolveStagehandProviderConfig(stagehandProvider);
   const configuredModel = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
-  const model = stripOpenAiPrefix(configuredModel);
+  const model =
+    stagehandProvider === "openrouter" ? configuredModel.trim() : stripOpenAiPrefix(configuredModel);
 
   const schema = {
     type: "object",
@@ -146,7 +173,6 @@ async function buildAiClarificationPlan(
       summary: { type: "string" },
       questions: {
         type: "array",
-        maxItems: MAX_CLARIFICATION_QUESTIONS,
         items: {
           type: "object",
           properties: {
@@ -158,8 +184,7 @@ async function buildAiClarificationPlan(
             reason: { type: "string" },
             choices: {
               type: ["array", "null"],
-              items: { type: "string" },
-              maxItems: 6
+              items: { type: "string" }
             },
             suggestedAnswer: { type: ["string", "null"] },
             required: { type: "boolean" }
@@ -191,13 +216,14 @@ async function buildAiClarificationPlan(
             "Prefer multiple-choice questions with concrete wording.",
             "If mismatch includes one-side UV vs both-sides UV, ask that explicitly.",
             "If mismatch includes shipping intent ambiguity, ask about economy vs speed preference.",
+            "If the run shows invalid turnaround/coating or no numeric price, ask clarifications that help avoid unsupported selections.",
             "If a field is already explicit and unambiguous, do not ask about it.",
             "Return JSON only using the schema.",
             "",
             `Current request: ${formatRequestSummary(request)}`,
             "",
-            "Strict mismatch details:",
-            strictFailures.map((result, idx) => formatStrictFailureContext(result, idx + 1)).join("\n\n")
+            "Failure details:",
+            clarificationFailures.map((result, idx) => formatStrictFailureContext(result, idx + 1)).join("\n\n")
           ].join("\n")
         }
       ],
@@ -261,7 +287,7 @@ function sanitizeAiClarificationPlan(value: unknown): ClarificationPlan | undefi
   const summary =
     typeof record.summary === "string" && record.summary.trim()
       ? record.summary.trim()
-      : "Some strict-match details are ambiguous and need clarification.";
+      : "Some quote details are ambiguous and need clarification.";
 
   const rawQuestions = Array.isArray(record.questions) ? record.questions : [];
   const questions: ClarificationQuestion[] = [];
@@ -375,6 +401,16 @@ function buildFallbackClarificationPlan(request: QuoteRequest, failures: QuoteRe
     .join("\n")
     .toLowerCase();
 
+  const hasSizeMismatch =
+    /size mismatch/.test(failureText) ||
+    (/size/.test(failureText) && /instead of/.test(failureText));
+  const hasQuantityMismatch =
+    /quantity mismatch/.test(failureText) ||
+    (/quantity/.test(failureText) && /instead of/.test(failureText));
+  const hasShippingAmbiguity =
+    /(shipping|cheapest|economy|turnaround)/.test(failureText) &&
+    (!request.turnaround || !request.requestedOptions?.shippingPreference);
+
   const questions: ClarificationQuestion[] = [];
 
   if (/(uv|coating|finish|one side|both side)/.test(failureText)) {
@@ -392,7 +428,7 @@ function buildFallbackClarificationPlan(request: QuoteRequest, failures: QuoteRe
     });
   }
 
-  if (/(size mismatch|\bsize\b|\b4x6\b|\b6x9\b)/.test(failureText)) {
+  if (hasSizeMismatch) {
     questions.push({
       key: "size",
       prompt: "Confirm the exact size required for strict matching.",
@@ -403,18 +439,19 @@ function buildFallbackClarificationPlan(request: QuoteRequest, failures: QuoteRe
     });
   }
 
-  if (/(quantity|\b1,000\b|\b1000\b|\b2,500\b|\b2500\b)/.test(failureText)) {
+  if (hasQuantityMismatch) {
+    const quantityChoices = dedupeChoiceList([String(request.quantity ?? 2500), "1000", "5000"]);
     questions.push({
       key: "quantity",
       prompt: "Confirm the exact quantity required for strict matching.",
       reason: "At least one run showed a quantity mismatch.",
-      choices: [String(request.quantity ?? 2500), "1000", "5000"],
+      choices: quantityChoices,
       suggestedAnswer: typeof request.quantity === "number" ? String(request.quantity) : undefined,
       required: true
     });
   }
 
-  if (/(shipping|cheapest|economy|turnaround)/.test(failureText)) {
+  if (hasShippingAmbiguity) {
     questions.push({
       key: "shippingPreference",
       prompt: "How should shipping/turnaround be interpreted in strict mode?",
@@ -429,10 +466,60 @@ function buildFallbackClarificationPlan(request: QuoteRequest, failures: QuoteRe
     });
   }
 
+  if (/(invalid turnaround|please call|price_not_displayed|could not extract numeric pricing)/.test(failureText)) {
+    questions.push({
+      key: "turnaround",
+      prompt: "Which turnaround should be enforced to avoid unsupported options?",
+      reason: "The run selected a non-quotable turnaround path and lost numeric pricing.",
+      choices: ["Economy", "Fast", "Faster"],
+      suggestedAnswer: request.turnaround ?? "Economy",
+      required: true
+    });
+  }
+
+  if (/(invalid coating|coatingid)/.test(failureText)) {
+    questions.push({
+      key: "finish",
+      prompt: "Which finish should be enforced to avoid invalid coating requests?",
+      reason: "The run encountered an invalid coating combination.",
+      choices: ["No UV", "High Gloss UV", "High Gloss UV on ONE SIDE"],
+      suggestedAnswer: request.finish,
+      required: true
+    });
+  }
+
+  if (!request.postalCode && /(shipping|economy|hamtramck|postal|zip)/.test(failureText)) {
+    questions.push({
+      key: "postalCode",
+      prompt: "Enter destination ZIP/postal code for shipping validation.",
+      reason: "Shipping preference was requested without a concrete destination code.",
+      suggestedAnswer: undefined,
+      required: false
+    });
+  }
+
   return {
-    summary: "Strict mode needs a bit more intent detail to avoid ambiguous option mapping.",
+    summary: "The run hit ambiguous or unsupported configuration states and needs extra intent detail.",
     questions: questions.slice(0, MAX_CLARIFICATION_QUESTIONS)
   };
+}
+
+function dedupeChoiceList(values: string[]): string[] {
+  const seen = new Set<string>();
+  const outputValues: string[] = [];
+  for (const value of values) {
+    const normalized = value.replace(/\s+/g, " ").trim();
+    if (!normalized) {
+      continue;
+    }
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    outputValues.push(normalized);
+  }
+  return outputValues;
 }
 
 async function askClarificationQuestion(

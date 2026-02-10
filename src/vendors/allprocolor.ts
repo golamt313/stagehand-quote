@@ -1,4 +1,6 @@
 import path from "node:path";
+import { stdin as processInput, stdout as processOutput } from "node:process";
+import { createInterface } from "node:readline/promises";
 import { inferBlockedReason, isAntiBotText } from "../antiBot.js";
 import {
   resolveConfiguredStagehandProvider,
@@ -56,6 +58,45 @@ interface RequestedConfigMatch {
   matchesRequestedConfig: boolean;
   reason: string;
   nextAction: string | null;
+}
+
+interface UnresolvedConfiguratorControl {
+  key: string;
+  label: string;
+  selector: string;
+  selectedText: string | null;
+  options: string[];
+  requiredLikely: boolean;
+}
+
+interface ConfiguratorValidationSnapshot {
+  controls: UnresolvedConfiguratorControl[];
+  errors: string[];
+}
+
+interface MidRunClarificationQuestion {
+  key: string;
+  controlKey?: string;
+  prompt: string;
+  reason: string;
+  choices?: string[];
+  suggestedAnswer?: string;
+  required: boolean;
+}
+
+interface MidRunClarificationPlan {
+  summary: string;
+  questions: MidRunClarificationQuestion[];
+}
+
+interface MidRunClarificationAnswer {
+  question: MidRunClarificationQuestion;
+  value: string;
+}
+
+interface MidRunClarificationResult {
+  updatedRequest: boolean;
+  resolvedExtracted?: ExtractedQuote;
 }
 
 interface ProductIntent {
@@ -135,6 +176,10 @@ const transientLineState = {
 };
 
 let activePerfCollector: VendorPerfCollector | undefined;
+
+const MID_RUN_MAX_CLARIFICATION_QUESTIONS = 3;
+const MID_RUN_MAX_CLARIFICATION_ROUNDS = 2;
+let progressHeartbeatPauseDepth = 0;
 
 class VendorPerfCollector {
   private readonly startedAtMs = Date.now();
@@ -713,6 +758,9 @@ async function runWithRealtimeStatus<T>(args: {
   const startedAt = Date.now();
 
   const interval = setInterval(() => {
+    if (progressHeartbeatPauseDepth > 0) {
+      return;
+    }
     const elapsedSec = Math.max(1, Math.floor((Date.now() - startedAt) / 1000));
     args.progress.heartbeat(
       args.percent,
@@ -725,6 +773,17 @@ async function runWithRealtimeStatus<T>(args: {
   } finally {
     clearInterval(interval);
     args.progress.clearTransientLine();
+  }
+}
+
+async function withPausedProgressHeartbeats<T>(task: () => Promise<T>): Promise<T> {
+  progressHeartbeatPauseDepth += 1;
+  clearTransientProgressLine();
+  try {
+    return await task();
+  } finally {
+    progressHeartbeatPauseDepth = Math.max(0, progressHeartbeatPauseDepth - 1);
+    clearTransientProgressLine();
   }
 }
 
@@ -1186,11 +1245,6 @@ function extractProductSearchPhrase(rawQuery: string): string {
   return cleaned || rawQuery;
 }
 
-function shouldUseDeterministicAllProFlow(_request: QuoteRequest): boolean {
-  const flag = (process.env.ALLPROCOLOR_DETERMINISTIC ?? "1").trim().toLowerCase();
-  return !(flag === "0" || flag === "false" || flag === "off");
-}
-
 async function navigateToConfiguratorWithAiRouting(
   session: StagehandSession,
   request: QuoteRequest,
@@ -1578,15 +1632,6 @@ async function detectConfiguratorProfile(session: StagehandSession): Promise<"st
   });
 }
 
-async function hasAllProConfiguratorControls(session: StagehandSession): Promise<boolean> {
-  return session.page.evaluate(() => {
-    const quantity = document.querySelector("#Quantity");
-    const size = document.querySelector("#ProductSizeId");
-    const stock = document.querySelector("#PaperStockId");
-    return Boolean(quantity && size && stock);
-  });
-}
-
 async function configureAndExtractQuoteDeterministically(
   session: StagehandSession,
   request: QuoteRequest,
@@ -1600,7 +1645,7 @@ async function configureAndExtractQuoteDeterministically(
   }
 
   if (profile === "unknown") {
-    notes.push("Deterministic configuration skipped: unsupported configurator profile.");
+    notes.push("Deterministic option fallback skipped: unsupported configurator profile.");
     return undefined;
   }
 
@@ -1631,7 +1676,7 @@ async function configureAndExtractQuoteDeterministically(
   } else {
     notes.push("Deterministic size: no requested size provided; leaving default.");
   }
-  await sleep(1000);
+  await sleep(900);
 
   onProgress?.(3, totalSteps, "Applying deterministic paper stock");
   if (request.paperStock) {
@@ -1645,7 +1690,7 @@ async function configureAndExtractQuoteDeterministically(
   } else {
     notes.push("Deterministic stock: no requested stock provided; leaving default.");
   }
-  await sleep(1100);
+  await sleep(1000);
 
   onProgress?.(4, totalSteps, "Applying deterministic coating and sides");
   await selectConfiguratorOptionByPatterns(
@@ -1677,15 +1722,19 @@ async function configureAndExtractQuoteDeterministically(
   } else {
     notes.push("Deterministic color: no requested color/sides provided; leaving default.");
   }
-  await sleep(1200);
+  await sleep(1100);
 
   onProgress?.(5, totalSteps, "Selecting deterministic turnaround");
   await waitForTurnaroundOptions(session, Math.min(stepTimeoutMs, 20000));
   await selectTurnaroundOption(session, request.turnaround, notes);
-  await sleep(1200);
+  await sleep(1100);
 
   onProgress?.(6, totalSteps, "Extracting deterministic quote summary");
-  const extracted = await waitForDeterministicQuoteSummary(session, stepTimeoutMs, notes);
+  const extracted = await waitForDeterministicQuoteSummary(
+    session,
+    Math.min(stepTimeoutMs, 15000),
+    notes
+  );
   if (extracted && hasNumericPriceText(extracted.priceText)) {
     notes.push("Deterministic configurator extraction produced a numeric price.");
   }
@@ -1725,7 +1774,11 @@ async function configureBannerQuoteDeterministically(
       }, request.quantity)
       .catch(() => false);
 
-    notes.push(setQty ? `Deterministic banner quantity: set to ${request.quantity}.` : "Deterministic banner quantity: control not found.");
+    notes.push(
+      setQty
+        ? `Deterministic banner quantity: set to ${request.quantity}.`
+        : "Deterministic banner quantity: control not found."
+    );
   } else {
     notes.push("Deterministic banner quantity: no requested quantity provided; leaving default.");
   }
@@ -1768,12 +1821,12 @@ async function configureBannerQuoteDeterministically(
               return true;
             };
 
-            const ok =
+            return (
               assign("#customWidthFeet", widthFeet) &&
               assign("#customWidthInch", widthInches) &&
               assign("#customHeightFeet", heightFeet) &&
-              assign("#customHeightInch", heightInches);
-            return ok;
+              assign("#customHeightInch", heightInches)
+            );
           }, dims)
           .catch(() => false);
 
@@ -1827,10 +1880,14 @@ async function configureBannerQuoteDeterministically(
   onProgress?.(5, totalSteps, "Selecting deterministic banner turnaround");
   await waitForAnyTurnaroundOptions(session, Math.min(stepTimeoutMs, 18000));
   await selectTurnaroundOptionByNames(session, ["turnaround", "custom_turnaround"], request.turnaround, notes);
-  await sleep(1100);
+  await sleep(1000);
 
   onProgress?.(6, totalSteps, "Extracting deterministic banner quote summary");
-  const extracted = await waitForDeterministicQuoteSummary(session, stepTimeoutMs, notes);
+  const extracted = await waitForDeterministicQuoteSummary(
+    session,
+    Math.min(stepTimeoutMs, 15000),
+    notes
+  );
   if (extracted && hasNumericPriceText(extracted.priceText)) {
     notes.push("Deterministic banner extraction produced a numeric price.");
   }
@@ -1843,6 +1900,7 @@ function parseSizeToDimensions(size: string): { width: number; height: number } 
   if (!match) {
     return undefined;
   }
+
   const width = Number.parseFloat(match[1]);
   const height = Number.parseFloat(match[2]);
   if (Number.isNaN(width) || Number.isNaN(height)) {
@@ -1890,11 +1948,9 @@ function buildColorPatterns(colorSpec: QuoteRequest["colorSpec"]): string[] {
   if (normalized.includes("4/0") || normalized.includes("single") || normalized.includes("one side")) {
     return ["4/0", "one side", "single side", "single sided", "front only"];
   }
-
   if (normalized.includes("4/4") || normalized.includes("double") || normalized.includes("both")) {
     return ["4/4", "two side", "double side", "double sided", "both side", "full color both"];
   }
-
   return ["4/4", "two side", "double side", "double sided", "both side", "full color both"];
 }
 
@@ -1954,13 +2010,12 @@ async function selectConfiguratorOptionByPatterns(
         };
       }
 
-      const changed = select.value !== selected.value;
       select.value = selected.value;
       select.dispatchEvent(new Event("input", { bubbles: true }));
       select.dispatchEvent(new Event("change", { bubbles: true }));
+
       return {
         applied: true,
-        changed,
         selectedText: selected.text
       };
     },
@@ -2042,7 +2097,7 @@ async function selectTurnaroundOptionByNames(
     const selector = turnaroundNames.map((name) => `input.com_radio[name='${name}']`).join(",");
     const radios = Array.from(document.querySelectorAll(selector));
     if (radios.length === 0) {
-      return { applied: false, reason: "missing_turnaround" };
+      return { applied: false, reason: "missing_turnaround" as const, selectedText: null as string | null };
     }
 
     const rows = radios.map((radio, index) => {
@@ -2060,29 +2115,27 @@ async function selectTurnaroundOptionByNames(
       .split(" ")
       .filter(Boolean);
 
-    const byAllTokens = rows.find(
+    const eligibleRows = rows.filter((row) => !row.normalized.includes("please call"));
+    const byAllTokens = eligibleRows.find(
       (row) => requestedTokens.length > 0 && requestedTokens.every((token) => row.normalized.includes(token))
     );
-    const byAnyTokens = rows.find(
+    const byAnyTokens = eligibleRows.find(
       (row) => requestedTokens.length > 0 && requestedTokens.some((token) => row.normalized.includes(token))
     );
-    const nonCallRows = rows.filter((row) => !row.normalized.includes("please call"));
-    const checkedNonCall = nonCallRows.find((row) => row.checked);
-    const firstNonCall = nonCallRows[0];
+    const checkedEligible = eligibleRows.find((row) => row.checked);
+    const firstEligible = eligibleRows[0];
     const alreadyChecked = rows.find((row) => row.checked);
-    const target =
-      byAllTokens ??
-      byAnyTokens ??
-      checkedNonCall ??
-      firstNonCall ??
-      alreadyChecked ??
-      rows[0];
-    const radio = radios[target.index] as HTMLInputElement;
+    const target = byAllTokens ?? byAnyTokens ?? checkedEligible ?? firstEligible ?? alreadyChecked ?? rows[0];
 
+    if (!target || target.normalized.includes("please call")) {
+      return { applied: false, reason: "only_please_call_options" as const, selectedText: target?.text ?? null };
+    }
+
+    const radio = radios[target.index] as HTMLInputElement;
     radio.click();
     radio.dispatchEvent(new Event("input", { bubbles: true }));
     radio.dispatchEvent(new Event("change", { bubbles: true }));
-    return { applied: true, selectedText: target.text || null };
+    return { applied: true, reason: "ok" as const, selectedText: target.text || null };
   }, { requested: requestedTurnaround ?? "", turnaroundNames: names });
 
   if (!result.applied) {
@@ -2110,7 +2163,7 @@ async function waitForDeterministicQuoteSummary(
         return extracted;
       }
     }
-    await sleep(800);
+    await sleep(700);
   }
 
   if (!last) {
@@ -2120,6 +2173,742 @@ async function waitForDeterministicQuoteSummary(
 
   notes.push("Deterministic quote summary extractor did not detect numeric pricing before timeout.");
   return last;
+}
+
+async function maybeRunMidRunClarification(args: {
+  session: StagehandSession;
+  request: QuoteRequest;
+  extracted: ExtractedQuote | undefined;
+  notes: string[];
+  stepTimeoutMs: number;
+  onProgress?: (step: number, total: number, message: string) => void;
+  round: number;
+}): Promise<MidRunClarificationResult> {
+  if (args.round >= MID_RUN_MAX_CLARIFICATION_ROUNDS) {
+    args.notes.push("Mid-run clarification limit reached for this run.");
+    return { updatedRequest: false };
+  }
+
+  if (!processInput.isTTY || !processOutput.isTTY) {
+    args.notes.push("Mid-run clarification skipped: non-interactive terminal.");
+    return { updatedRequest: false };
+  }
+
+  const snapshot = await collectConfiguratorValidationSnapshot(args.session).catch(() => ({
+    controls: [],
+    errors: []
+  }));
+
+  if (snapshot.controls.length === 0 && snapshot.errors.length === 0) {
+    return { updatedRequest: false };
+  }
+
+  const aiPlan = await buildAiMidRunClarificationPlan(args.request, snapshot, args.extracted).catch(() => undefined);
+  const plan =
+    aiPlan && aiPlan.questions.length > 0
+      ? aiPlan
+      : buildFallbackMidRunClarificationPlan(args.request, snapshot, args.extracted);
+
+  if (plan.questions.length === 0) {
+    return { updatedRequest: false };
+  }
+
+  args.onProgress?.(1, 1, "Waiting for clarification on required configurator options");
+  const answers = await withPausedProgressHeartbeats(async () => {
+    processOutput.write("\nConfigurator requires additional required option details.\n");
+    processOutput.write(`${plan.summary}\n`);
+
+    const rl = createInterface({ input: processInput, output: processOutput });
+    const collected: MidRunClarificationAnswer[] = [];
+    try {
+      for (let idx = 0; idx < plan.questions.length; idx += 1) {
+        const question = plan.questions[idx];
+        const answer = await askMidRunClarificationQuestion(rl, question, idx + 1, plan.questions.length);
+        if (answer) {
+          collected.push({ question, value: answer });
+        }
+      }
+    } finally {
+      rl.close();
+    }
+
+    return collected;
+  });
+
+  if (answers.length === 0) {
+    args.notes.push("Mid-run clarification skipped: no answers provided.");
+    return { updatedRequest: false };
+  }
+
+  const updated = await applyMidRunClarificationAnswers({
+    session: args.session,
+    request: args.request,
+    snapshot,
+    answers,
+    notes: args.notes,
+    stepTimeoutMs: args.stepTimeoutMs
+  });
+
+  if (!updated) {
+    args.notes.push("Mid-run clarification produced no effective request or control updates.");
+    return { updatedRequest: false };
+  }
+
+  const extractedAfter = await waitForDeterministicQuoteSummary(
+    args.session,
+    Math.min(args.stepTimeoutMs, 15000),
+    args.notes
+  ).catch(() => undefined);
+
+  if (!extractedAfter) {
+    return { updatedRequest: true };
+  }
+
+  if (hasPricingSignal(extractedAfter)) {
+    const strictMode = getQuoteMatchMode(args.request) === "strict";
+    if (!strictMode) {
+      args.notes.push("Mid-run clarification produced a numeric price in permissive mode.");
+      return { updatedRequest: true, resolvedExtracted: extractedAfter };
+    }
+
+    const match = await assessRequestedConfigMatch(args.session, args.request, extractedAfter).catch(() => undefined);
+    if (match?.matchesRequestedConfig) {
+      args.notes.push("Mid-run clarification resolved required options and matched requested configuration.");
+      return { updatedRequest: true, resolvedExtracted: extractedAfter };
+    }
+
+    args.notes.push(`Mid-run clarification still mismatched: ${match?.reason ?? "unknown mismatch"}.`);
+  }
+
+  return { updatedRequest: true };
+}
+
+async function collectConfiguratorValidationSnapshot(
+  session: StagehandSession
+): Promise<ConfiguratorValidationSnapshot> {
+  return session.page.evaluate(() => {
+    const normalize = (value: string): string => value.replace(/\s+/g, " ").trim();
+    const slug = (value: string): string =>
+      value
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "") || "option";
+
+    const isVisible = (element: Element): boolean => {
+      if (!(element instanceof HTMLElement)) {
+        return false;
+      }
+      const style = window.getComputedStyle(element);
+      if (style.display === "none" || style.visibility === "hidden") {
+        return false;
+      }
+      return element.offsetParent !== null || style.position === "fixed";
+    };
+
+    const selectControls = Array.from(document.querySelectorAll("select"))
+      .map((select) => {
+        if (!(select instanceof HTMLSelectElement) || select.disabled || !isVisible(select)) {
+          return null;
+        }
+
+        const id = select.id?.trim();
+        const name = (select.getAttribute("name") ?? "").trim();
+        const selector = id
+          ? `#${id}`
+          : name
+            ? `select[name='${name.replace(/'/g, "\\'")}']`
+            : null;
+        if (!selector) {
+          return null;
+        }
+
+        const linkedLabel = id ? document.querySelector(`label[for='${id}']`) : null;
+        const rowHeader = select.closest("tr")?.querySelector("th, td");
+        const precedingLabel = select.closest("div")?.querySelector("label");
+        const fallbackLabel = select.getAttribute("aria-label") || name || id || "option";
+        const label = normalize(
+          (linkedLabel?.textContent ?? rowHeader?.textContent ?? precedingLabel?.textContent ?? fallbackLabel) ||
+            fallbackLabel
+        );
+
+        const options = Array.from(select.options)
+          .map((option) => normalize(option.textContent ?? ""))
+          .filter((value) => value.length > 0)
+          .slice(0, 24);
+        const selected = select.options[select.selectedIndex];
+        const selectedText = normalize(selected?.textContent ?? "") || null;
+        const selectedValue = normalize(selected?.value ?? "");
+
+        const placeholder =
+          !selectedValue ||
+          /select one|choose|please select|--select/i.test(selectedText ?? "") ||
+          /select one|choose|please select|--select/i.test(selectedValue);
+        const requiredBySemantics = /quantity|qty|size|stock|paper|material|color|colour|side|coating|finish|turnaround|shipping|zip|postal/.test(
+          `${id ?? ""} ${name} ${label}`.toLowerCase()
+        );
+        const requiredLikely =
+          select.required ||
+          select.getAttribute("aria-required") === "true" ||
+          /\*/.test(label) ||
+          /required/i.test(label) ||
+          requiredBySemantics;
+
+        if (!placeholder || !requiredLikely) {
+          return null;
+        }
+
+        return {
+          key: slug(`${id || name || label}`),
+          label,
+          selector,
+          selectedText,
+          options,
+          requiredLikely: Boolean(requiredLikely)
+        };
+      })
+      .filter((item) => item !== null)
+      .slice(0, 12);
+
+    const errorSelectors = [
+      "#showError",
+      ".error",
+      ".text-danger",
+      ".validation-error",
+      ".field-validation-error",
+      ".validation-summary-errors li"
+    ];
+
+    const errors = Array.from(
+      new Set(
+        errorSelectors.flatMap((selector) =>
+          Array.from(document.querySelectorAll(selector))
+            .filter((element) => isVisible(element))
+            .map((element) => normalize(element.textContent ?? ""))
+            .filter((text) => text.length > 0)
+        )
+      )
+    ).slice(0, 10);
+
+    return {
+      controls: selectControls,
+      errors
+    };
+  });
+}
+
+async function buildAiMidRunClarificationPlan(
+  request: QuoteRequest,
+  snapshot: ConfiguratorValidationSnapshot,
+  extracted: ExtractedQuote | undefined
+): Promise<MidRunClarificationPlan | undefined> {
+  const controlKeys = new Set(snapshot.controls.map((control) => control.key));
+  if (controlKeys.size === 0) {
+    return undefined;
+  }
+
+  const aiResponse = await callLlmJsonSchema<{
+    summary: string;
+    questions: Array<{
+      key: string;
+      controlKey: string | null;
+      prompt: string;
+      reason: string;
+      choices: string[] | null;
+      suggestedAnswer: string | null;
+      required: boolean;
+    }>;
+  }>({
+    metricLabel: "clarify.mid_run_required_options",
+    prompt: [
+      "You are helping complete a print configurator in strict mode.",
+      "Identify unresolved required options and ask at most 3 clarification questions.",
+      "Use controlKey from provided unresolvedControls whenever possible.",
+      "Questions must be specific and actionable for option selection, not generic confirmations.",
+      "If page errors mention invalid coating/turnaround or Please Call pricing, ask clarifications to resolve required selections.",
+      "Return only JSON matching schema.",
+      `Request: ${formatRequestedOptionSummary(request)}`,
+      `Extracted summary: ${JSON.stringify(extracted ?? {})}`,
+      `Page validation errors: ${JSON.stringify(snapshot.errors)}`,
+      `Unresolved controls: ${JSON.stringify(snapshot.controls)}`
+    ].join("\n"),
+    schema: {
+      type: "object",
+      properties: {
+        summary: { type: "string" },
+        questions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              key: { type: "string" },
+              controlKey: { type: ["string", "null"] },
+              prompt: { type: "string" },
+              reason: { type: "string" },
+              choices: {
+                type: ["array", "null"],
+                items: { type: "string" }
+              },
+              suggestedAnswer: { type: ["string", "null"] },
+              required: { type: "boolean" }
+            },
+            required: ["key", "controlKey", "prompt", "reason", "choices", "suggestedAnswer", "required"],
+            additionalProperties: false
+          }
+        }
+      },
+      required: ["summary", "questions"],
+      additionalProperties: false
+    }
+  });
+
+  return sanitizeMidRunClarificationPlan(aiResponse, controlKeys);
+}
+
+function sanitizeMidRunClarificationPlan(
+  value: {
+    summary: string;
+    questions: Array<{
+      key: string;
+      controlKey: string | null;
+      prompt: string;
+      reason: string;
+      choices: string[] | null;
+      suggestedAnswer: string | null;
+      required: boolean;
+    }>;
+  },
+  controlKeys: Set<string>
+): MidRunClarificationPlan | undefined {
+  const summary = value.summary?.trim() || "Required configurator options are still unresolved.";
+  const outputQuestions: MidRunClarificationQuestion[] = [];
+  const seen = new Set<string>();
+
+  for (const question of value.questions ?? []) {
+    const sanitized = sanitizeMidRunClarificationQuestion(question, controlKeys);
+    if (!sanitized) {
+      continue;
+    }
+    const dedupe = `${sanitized.key}|${sanitized.controlKey ?? ""}|${sanitized.prompt.toLowerCase()}`;
+    if (seen.has(dedupe)) {
+      continue;
+    }
+    seen.add(dedupe);
+    outputQuestions.push(sanitized);
+    if (outputQuestions.length >= MID_RUN_MAX_CLARIFICATION_QUESTIONS) {
+      break;
+    }
+  }
+
+  if (outputQuestions.length === 0) {
+    return undefined;
+  }
+
+  return {
+    summary,
+    questions: outputQuestions
+  };
+}
+
+function sanitizeMidRunClarificationQuestion(
+  question: {
+    key: string;
+    controlKey: string | null;
+    prompt: string;
+    reason: string;
+    choices: string[] | null;
+    suggestedAnswer: string | null;
+    required: boolean;
+  },
+  controlKeys: Set<string>
+): MidRunClarificationQuestion | undefined {
+  const prompt = question.prompt?.trim();
+  const reason = question.reason?.trim();
+  if (!prompt || !reason) {
+    return undefined;
+  }
+
+  const normalizedChoices = dedupeChoiceStrings(question.choices ?? []).slice(0, 6);
+  const controlKey = question.controlKey && controlKeys.has(question.controlKey) ? question.controlKey : undefined;
+
+  return {
+    key: question.key?.trim() || "option",
+    controlKey,
+    prompt,
+    reason,
+    choices: normalizedChoices.length > 0 ? normalizedChoices : undefined,
+    suggestedAnswer: question.suggestedAnswer?.trim() || undefined,
+    required: question.required === true
+  };
+}
+
+function buildFallbackMidRunClarificationPlan(
+  request: QuoteRequest,
+  snapshot: ConfiguratorValidationSnapshot,
+  extracted: ExtractedQuote | undefined
+): MidRunClarificationPlan {
+  const questions: MidRunClarificationQuestion[] = [];
+
+  for (const control of snapshot.controls) {
+    const key = inferClarificationKeyFromControlLabel(control.label, control.key);
+    const choices = dedupeChoiceStrings(control.options)
+      .filter((choice) => !isPlaceholderChoice(choice))
+      .slice(0, 6);
+
+    questions.push({
+      key,
+      controlKey: control.key,
+      prompt: `Required option \"${control.label}\" is not set. Which value should I choose?`,
+      reason:
+        snapshot.errors[0] ||
+        "The configurator still has unresolved required selections and cannot produce a valid strict quote.",
+      choices: choices.length > 0 ? choices : undefined,
+      suggestedAnswer: suggestedAnswerForClarificationKey(key, request),
+      required: true
+    });
+
+    if (questions.length >= MID_RUN_MAX_CLARIFICATION_QUESTIONS) {
+      break;
+    }
+  }
+
+  if (questions.length === 0 && extracted?.priceText && /please call/i.test(extracted.priceText)) {
+    questions.push({
+      key: "finish",
+      prompt: "The quote shows 'Please Call'. Which coating/finish should be selected?",
+      reason: "A required option appears unresolved and blocks instant numeric pricing.",
+      choices: ["No UV", "High Gloss UV", "High Gloss UV on ONE SIDE"],
+      suggestedAnswer: request.finish,
+      required: true
+    });
+  }
+
+  return {
+    summary:
+      "The configurator has unresolved required options. I need a few concrete choices to continue this run and get numeric pricing.",
+    questions
+  };
+}
+
+async function askMidRunClarificationQuestion(
+  rl: ReturnType<typeof createInterface>,
+  question: MidRunClarificationQuestion,
+  index: number,
+  total: number
+): Promise<string | undefined> {
+  processOutput.write(`\nClarification ${index}/${total}\n`);
+  processOutput.write(`Why this matters: ${question.reason}\n`);
+
+  if (question.choices && question.choices.length > 0) {
+    processOutput.write(`${question.prompt}\n`);
+    question.choices.forEach((choice, choiceIdx) => {
+      const suggested =
+        question.suggestedAnswer && choice.toLowerCase() === question.suggestedAnswer.toLowerCase();
+      processOutput.write(`  ${choiceIdx + 1}) ${choice}${suggested ? " (recommended)" : ""}\n`);
+    });
+
+    while (true) {
+      const answer = await rl.question("Choose option number, type custom text, or press Enter to skip: ");
+      const trimmed = answer.trim();
+      if (!trimmed) {
+        return undefined;
+      }
+
+      if (isAffirmativeAnswer(trimmed) && question.suggestedAnswer) {
+        return question.suggestedAnswer;
+      }
+      if (isNegativeAnswer(trimmed)) {
+        return undefined;
+      }
+
+      const indexValue = Number.parseInt(trimmed, 10) - 1;
+      if (!Number.isNaN(indexValue) && question.choices[indexValue]) {
+        return question.choices[indexValue];
+      }
+
+      return trimmed;
+    }
+  }
+
+  const suggested = question.suggestedAnswer ? ` [suggested: ${question.suggestedAnswer}]` : "";
+  const answer = await rl.question(`${question.prompt}${suggested} (press Enter to skip): `);
+  const trimmed = answer.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (isAffirmativeAnswer(trimmed) && question.suggestedAnswer) {
+    return question.suggestedAnswer;
+  }
+  if (isNegativeAnswer(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+async function applyMidRunClarificationAnswers(args: {
+  session: StagehandSession;
+  request: QuoteRequest;
+  snapshot: ConfiguratorValidationSnapshot;
+  answers: MidRunClarificationAnswer[];
+  notes: string[];
+  stepTimeoutMs: number;
+}): Promise<boolean> {
+  const controlMap = new Map(args.snapshot.controls.map((control) => [control.key, control]));
+  let updated = false;
+
+  for (const answer of args.answers) {
+    const value = answer.value.trim();
+    if (!value) {
+      continue;
+    }
+
+    const requestUpdated = applyAnswerToQuoteRequest(
+      args.request,
+      answer.question.key,
+      value,
+      answer.question.controlKey
+    );
+    updated = updated || requestUpdated;
+
+    if (answer.question.controlKey) {
+      const control = controlMap.get(answer.question.controlKey);
+      if (control) {
+        const applied = await selectConfiguratorOptionByPatterns(
+          args.session,
+          control.selector,
+          [value],
+          control.label,
+          args.notes
+        ).catch(() => false);
+        if (applied) {
+          updated = true;
+          await waitForConfiguratorUpdate(args.session, Math.min(args.stepTimeoutMs, 3200));
+        }
+      }
+    }
+  }
+
+  return updated;
+}
+
+function applyAnswerToQuoteRequest(
+  request: QuoteRequest,
+  key: string,
+  value: string,
+  controlKey: string | undefined
+): boolean {
+  const normalizedKey = key.trim();
+  if (!normalizedKey) {
+    return false;
+  }
+
+  switch (normalizedKey) {
+    case "quantity": {
+      const parsed = Number.parseInt(value.replace(/[^0-9]/g, ""), 10);
+      if (!Number.isFinite(parsed) || parsed <= 0 || request.quantity === parsed) {
+        return false;
+      }
+      request.quantity = parsed;
+      return true;
+    }
+    case "size": {
+      const nextValue = normalizeSizeValue(value);
+      if (!nextValue || request.size === nextValue) {
+        return false;
+      }
+      request.size = nextValue;
+      return true;
+    }
+    case "paperStock":
+      if (request.paperStock === value) {
+        return false;
+      }
+      request.paperStock = value;
+      return true;
+    case "colorSpec": {
+      const nextValue = normalizeColorSpecValue(value);
+      if (!nextValue || request.colorSpec === nextValue) {
+        return false;
+      }
+      request.colorSpec = nextValue;
+      return true;
+    }
+    case "finish": {
+      const nextValue = normalizeFinishValue(value);
+      if (!nextValue || request.finish === nextValue) {
+        return false;
+      }
+      request.finish = nextValue;
+      return true;
+    }
+    case "turnaround":
+      if (request.turnaround === value) {
+        return false;
+      }
+      request.turnaround = value;
+      return true;
+    case "postalCode":
+      if (request.postalCode === value) {
+        return false;
+      }
+      request.postalCode = value;
+      return true;
+    case "shippingPreference": {
+      const requestedOptions = {
+        ...(request.requestedOptions ?? {})
+      };
+      const previous = requestedOptions.shippingPreference;
+      requestedOptions.shippingPreference = value;
+      request.requestedOptions = requestedOptions;
+      const inferred = inferTurnaroundFromPreference(value);
+      if (inferred) {
+        request.turnaround = inferred;
+      }
+      return previous !== value;
+    }
+    default: {
+      const requestedOptions = {
+        ...(request.requestedOptions ?? {})
+      };
+      const optionKey = toOptionKeySlug(controlKey || normalizedKey);
+      const previous = requestedOptions[optionKey];
+      requestedOptions[optionKey] = value;
+      request.requestedOptions = requestedOptions;
+      return previous !== value;
+    }
+  }
+}
+
+function inferClarificationKeyFromControlLabel(label: string, fallbackKey: string): string {
+  const normalized = `${label} ${fallbackKey}`.toLowerCase();
+  if (/\bquantity|qty|copies|pieces\b/.test(normalized)) {
+    return "quantity";
+  }
+  if (/\bsize|dimension|width|height\b/.test(normalized)) {
+    return "size";
+  }
+  if (/\bpaper|stock|material\b/.test(normalized)) {
+    return "paperStock";
+  }
+  if (/\bcolor|colour|side|sides\b/.test(normalized)) {
+    return "colorSpec";
+  }
+  if (/\bfinish|coating|lamination|uv\b/.test(normalized)) {
+    return "finish";
+  }
+  if (/\bturnaround|service|speed|rush\b/.test(normalized)) {
+    return "turnaround";
+  }
+  if (/\bzip|postal\b/.test(normalized)) {
+    return "postalCode";
+  }
+  return "requestedOptions";
+}
+
+function suggestedAnswerForClarificationKey(key: string, request: QuoteRequest): string | undefined {
+  switch (key) {
+    case "quantity":
+      return typeof request.quantity === "number" ? String(request.quantity) : undefined;
+    case "size":
+      return request.size;
+    case "paperStock":
+      return request.paperStock;
+    case "colorSpec":
+      return request.colorSpec;
+    case "finish":
+      return request.finish;
+    case "turnaround":
+      return request.turnaround;
+    case "postalCode":
+      return request.postalCode;
+    default:
+      return undefined;
+  }
+}
+
+function normalizeSizeValue(value: string): string | undefined {
+  const compact = value.replace(/\s+/g, "").toLowerCase();
+  const match = compact.match(/^([0-9]+(?:\.[0-9]+)?)x([0-9]+(?:\.[0-9]+)?)$/);
+  if (!match) {
+    return value;
+  }
+  return `${match[1]} x ${match[2]}`;
+}
+
+function normalizeColorSpecValue(value: string): string {
+  const normalized = value.toLowerCase();
+  if (normalized.includes("4/4") || normalized.includes("double") || normalized.includes("both")) {
+    return "4/4";
+  }
+  if (normalized.includes("4/0") || normalized.includes("single") || normalized.includes("one side")) {
+    return "4/0";
+  }
+  return value;
+}
+
+function normalizeFinishValue(value: string): string {
+  const normalized = value.toLowerCase();
+  if ((normalized.includes("both") || normalized.includes("all")) && normalized.includes("uv")) {
+    return "High Gloss UV";
+  }
+  if (normalized.includes("one side") && normalized.includes("uv")) {
+    return "High Gloss UV on ONE SIDE";
+  }
+  if (normalized.includes("no uv")) {
+    return "No UV";
+  }
+  return value;
+}
+
+function inferTurnaroundFromPreference(value: string): string | undefined {
+  const normalized = value.toLowerCase();
+  if (normalized.includes("economy") || normalized.includes("cheapest") || normalized.includes("lowest")) {
+    return "Economy";
+  }
+  if (normalized.includes("fast") || normalized.includes("rush") || normalized.includes("quick")) {
+    return "Fast";
+  }
+  return undefined;
+}
+
+function dedupeChoiceStrings(values: string[]): string[] {
+  const seen = new Set<string>();
+  const output: string[] = [];
+  for (const value of values) {
+    const normalized = value.replace(/\s+/g, " ").trim();
+    if (!normalized) {
+      continue;
+    }
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    output.push(normalized);
+  }
+  return output;
+}
+
+function isPlaceholderChoice(value: string): boolean {
+  return /select one|choose|please select|--select/i.test(value);
+}
+
+function toOptionKeySlug(value: string): string {
+  return (
+    value
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "") || "option"
+  );
+}
+
+function isAffirmativeAnswer(value: string): boolean {
+  return ["y", "yes", "yeah", "yep", "correct", "confirm", "true"].includes(
+    value.trim().toLowerCase()
+  );
+}
+
+function isNegativeAnswer(value: string): boolean {
+  return ["n", "no", "nope", "false"].includes(value.trim().toLowerCase());
 }
 
 async function extractQuoteFromDom(session: StagehandSession): Promise<ExtractedQuote> {
@@ -2516,15 +3305,21 @@ async function configureAndExtractQuote(
   const strictMode = getQuoteMatchMode(request) === "strict";
   let notFoundActFailureCount = 0;
   let deterministicFallbackAttempted = false;
+  let clarificationEscalationNeeded = false;
+  let midRunClarificationCount = 0;
+
+  const markNotFoundActionFailure = (): void => {
+    notFoundActFailureCount += 1;
+  };
 
   const maybeRunDeterministicFallback = async (): Promise<ExtractedQuote | undefined> => {
-    if (deterministicFallbackAttempted || notFoundActFailureCount < 2) {
+    if (deterministicFallbackAttempted || clarificationEscalationNeeded || notFoundActFailureCount < 2) {
       return undefined;
     }
 
     deterministicFallbackAttempted = true;
     notes.push(
-      `Repeated AI action failures (Not Found x${notFoundActFailureCount}) detected; switching to deterministic option fallback.`
+      `Repeated AI action failures (Not Found x${notFoundActFailureCount}) detected; switching to deterministic option fallback before requesting clarification.`
     );
     onProgress?.(step, plannedSteps, "Applying deterministic fallback options");
 
@@ -2534,19 +3329,63 @@ async function configureAndExtractQuote(
       stepTimeoutMs,
       notes,
       onProgress
-    ).catch((error) => {
-      notes.push(`Deterministic fallback failed: ${asErrorMessage(error)}`);
+    ).catch((error: unknown) => {
+      notes.push(`Deterministic option fallback failed: ${asErrorMessage(error)}`);
       return undefined;
     });
 
     if (!deterministicExtracted) {
-      notes.push("Deterministic fallback returned no extractable quote details.");
+      const midRunClarification = await maybeRunMidRunClarification({
+        session,
+        request,
+        extracted: undefined,
+        notes,
+        stepTimeoutMs,
+        onProgress,
+        round: midRunClarificationCount
+      });
+      if (midRunClarification.updatedRequest) {
+        midRunClarificationCount += 1;
+        clarificationEscalationNeeded = false;
+        deterministicFallbackAttempted = false;
+        notFoundActFailureCount = 0;
+        if (midRunClarification.resolvedExtracted) {
+          return midRunClarification.resolvedExtracted;
+        }
+        notes.push("Applied mid-run clarifications and resuming AI configuration loop.");
+        return undefined;
+      }
+
+      notes.push("Deterministic option fallback returned no extractable quote details; requesting clarification.");
+      clarificationEscalationNeeded = true;
       return undefined;
     }
 
     lastExtracted = deterministicExtracted;
     if (!hasPricingSignal(deterministicExtracted)) {
-      notes.push("Deterministic fallback did not produce numeric pricing.");
+      const midRunClarification = await maybeRunMidRunClarification({
+        session,
+        request,
+        extracted: deterministicExtracted,
+        notes,
+        stepTimeoutMs,
+        onProgress,
+        round: midRunClarificationCount
+      });
+      if (midRunClarification.updatedRequest) {
+        midRunClarificationCount += 1;
+        clarificationEscalationNeeded = false;
+        deterministicFallbackAttempted = false;
+        notFoundActFailureCount = 0;
+        if (midRunClarification.resolvedExtracted) {
+          return midRunClarification.resolvedExtracted;
+        }
+        notes.push("Applied mid-run clarifications and resuming AI configuration loop.");
+        return undefined;
+      }
+
+      notes.push("Deterministic option fallback did not produce numeric pricing; requesting clarification.");
+      clarificationEscalationNeeded = true;
       return undefined;
     }
 
@@ -2555,30 +3394,58 @@ async function configureAndExtractQuote(
       request,
       deterministicExtracted
     ).catch((error) => {
-      notes.push(`Deterministic fallback match check failed: ${asErrorMessage(error)}`);
+      notes.push(`Deterministic option fallback match check failed: ${asErrorMessage(error)}`);
       return undefined;
     });
 
     if (deterministicMatch?.matchesRequestedConfig) {
-      notes.push("Deterministic fallback matched requested configuration.");
+      notes.push("Deterministic option fallback matched requested configuration.");
       return deterministicExtracted;
     }
 
     notes.push(
-      `Deterministic fallback mismatch: ${deterministicMatch?.reason ?? "unknown mismatch"}.`
+      `Deterministic option fallback mismatch: ${deterministicMatch?.reason ?? "unknown mismatch"}.`
     );
     if (!strictMode) {
       notes.push("Permissive mode: accepting deterministic fallback closest configuration.");
       return deterministicExtracted;
     }
 
+    const midRunClarification = await maybeRunMidRunClarification({
+      session,
+      request,
+      extracted: deterministicExtracted,
+      notes,
+      stepTimeoutMs,
+      onProgress,
+      round: midRunClarificationCount
+    });
+    if (midRunClarification.updatedRequest) {
+      midRunClarificationCount += 1;
+      clarificationEscalationNeeded = false;
+      deterministicFallbackAttempted = false;
+      notFoundActFailureCount = 0;
+      if (midRunClarification.resolvedExtracted) {
+        return midRunClarification.resolvedExtracted;
+      }
+      notes.push("Applied mid-run clarifications and resuming AI configuration loop.");
+      return undefined;
+    }
+
+    clarificationEscalationNeeded = true;
+    notes.push("Requesting clarification after deterministic option fallback mismatch.");
     return undefined;
   };
 
   while (step <= plannedSteps) {
-    const fallbackAfterAct = await maybeRunDeterministicFallback();
-    if (fallbackAfterAct) {
-      return fallbackAfterAct;
+    const fallbackBeforeStep = await maybeRunDeterministicFallback();
+    if (fallbackBeforeStep) {
+      return fallbackBeforeStep;
+    }
+
+    if (clarificationEscalationNeeded) {
+      notes.push("Stopping further option-setting actions until clarifications are provided.");
+      break;
     }
 
     onProgress?.(step, plannedSteps, "Analyzing current configurator state");
@@ -2671,14 +3538,16 @@ async function configureAndExtractQuote(
           const message = asErrorMessage(error);
           notes.push(`Adjust requested config step ${step} failed: ${message}`);
           if (isActNotFoundErrorMessage(message)) {
-            notFoundActFailureCount += 1;
+            markNotFoundActionFailure();
           }
         });
         await waitForConfiguratorUpdate(session, Math.min(stepTimeoutMs, 3500));
-
-        const deterministicFallbackExtracted = await maybeRunDeterministicFallback();
-        if (deterministicFallbackExtracted) {
-          return deterministicFallbackExtracted;
+        const fallbackAfterRequestedAdjust = await maybeRunDeterministicFallback();
+        if (fallbackAfterRequestedAdjust) {
+          return fallbackAfterRequestedAdjust;
+        }
+        if (clarificationEscalationNeeded) {
+          break;
         }
       }
       onProgress?.(step, plannedSteps, "Adjusting options toward requested configuration");
@@ -2707,15 +3576,17 @@ async function configureAndExtractQuote(
       const message = asErrorMessage(error);
       notes.push(`Configure progress step ${step} failed: ${message}`);
       if (isActNotFoundErrorMessage(message)) {
-        notFoundActFailureCount += 1;
+        markNotFoundActionFailure();
       }
       return undefined;
     });
     onProgress?.(step, plannedSteps, "Applying next configurator action");
-
-    const deterministicFallbackExtracted = await maybeRunDeterministicFallback();
-    if (deterministicFallbackExtracted) {
-      return deterministicFallbackExtracted;
+    const fallbackAfterConfigureAct = await maybeRunDeterministicFallback();
+    if (fallbackAfterConfigureAct) {
+      return fallbackAfterConfigureAct;
+    }
+    if (clarificationEscalationNeeded) {
+      break;
     }
 
     if (actResult && readActSuccess(actResult) === false) {
@@ -2751,14 +3622,16 @@ async function configureAndExtractQuote(
           const message = asErrorMessage(error);
           notes.push(`Adjust extracted config step ${step} failed: ${message}`);
           if (isActNotFoundErrorMessage(message)) {
-            notFoundActFailureCount += 1;
+            markNotFoundActionFailure();
           }
         });
         await waitForConfiguratorUpdate(session, Math.min(stepTimeoutMs, 3500));
-
-        const deterministicFallbackExtracted = await maybeRunDeterministicFallback();
-        if (deterministicFallbackExtracted) {
-          return deterministicFallbackExtracted;
+        const fallbackAfterExtractedAdjust = await maybeRunDeterministicFallback();
+        if (fallbackAfterExtractedAdjust) {
+          return fallbackAfterExtractedAdjust;
+        }
+        if (clarificationEscalationNeeded) {
+          break;
         }
       }
     }
@@ -3407,7 +4280,8 @@ async function callLlmJsonSchema<T>(args: {
   const stagehandProvider = resolveConfiguredStagehandProvider();
   const { apiKey, baseURL: baseUrl } = resolveStagehandProviderConfig(stagehandProvider);
   const configuredModel = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
-  const model = stripOpenAiPrefix(configuredModel);
+  const model =
+    stagehandProvider === "openrouter" ? configuredModel.trim() : stripOpenAiPrefix(configuredModel);
 
   const startedAtMs = Date.now();
 

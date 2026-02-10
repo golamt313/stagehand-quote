@@ -47,9 +47,20 @@ async function main(): Promise<void> {
   request.stagehandJsonFallbackModel = modelMetadata.stagehandJsonFallbackModel;
 
   let report = await runQuoteRequest(request);
+  let activeRequest = request;
+  const maxClarificationRounds = 3;
+  let clarificationRound = 0;
+  let previousRequestFingerprint = buildRequestFingerprint(activeRequest);
+  const seenFailureFingerprints = new Set<string>();
+  seenFailureFingerprints.add(buildFailureFingerprint(report));
 
-  const clarificationRetry = await collectStrictClarificationRetryRequest(request, report);
-  if (clarificationRetry) {
+  while (clarificationRound < maxClarificationRounds) {
+    const clarificationRetry = await collectStrictClarificationRetryRequest(activeRequest, report);
+    if (!clarificationRetry) {
+      break;
+    }
+
+    clarificationRound += 1;
     const retryRequest: QuoteRequest = {
       ...clarificationRetry.request,
       runId: makeRunId(),
@@ -61,14 +72,37 @@ async function main(): Promise<void> {
     retryRequest.stagehandModel = retryModelMetadata.stagehandModel;
     retryRequest.stagehandJsonFallbackModel = retryModelMetadata.stagehandJsonFallbackModel;
 
+    const nextRequestFingerprint = buildRequestFingerprint(retryRequest);
+    if (nextRequestFingerprint === previousRequestFingerprint) {
+      process.stdout.write(
+        "Clarification answers did not materially change the request; stopping retries to avoid a loop.\n"
+      );
+      break;
+    }
+
     const previousRunId = report.runId;
     process.stdout.write(
-      `\nApplying ${clarificationRetry.answeredCount} clarification answer${clarificationRetry.answeredCount === 1 ? "" : "s"} and rerunning strict mode once...\n`
+      `\nApplying ${clarificationRetry.answeredCount} clarification answer${clarificationRetry.answeredCount === 1 ? "" : "s"} and rerunning strict mode (${clarificationRound}/${maxClarificationRounds})...\n`
     );
     report = await runQuoteRequest(retryRequest);
+    activeRequest = retryRequest;
+    previousRequestFingerprint = nextRequestFingerprint;
     process.stdout.write(
       `Clarification retry complete (${previousRunId} -> ${report.runId}; vendors: ${clarificationRetry.failingVendors.join(", ")}).\n`
     );
+
+    if (report.results.every((result) => result.status === "success")) {
+      break;
+    }
+
+    const failureFingerprint = buildFailureFingerprint(report);
+    if (seenFailureFingerprints.has(failureFingerprint)) {
+      process.stdout.write(
+        "Outcome fingerprint repeated after clarification; stopping retries to avoid repeated prompts.\n"
+      );
+      break;
+    }
+    seenFailureFingerprints.add(failureFingerprint);
   }
 
   process.stdout.write("\nQuote run complete\n");
@@ -125,7 +159,9 @@ function parseProviderOrThrow(rawProvider: string, sourceFlag: string): Stagehan
   if (parsed) {
     return parsed;
   }
-  throw new Error(`Invalid ${sourceFlag} value: ${rawProvider}. Use 'nano-gpt' or 'synthetic.new'.`);
+  throw new Error(
+    `Invalid ${sourceFlag} value: ${rawProvider}. Use 'nano-gpt', 'synthetic.new', 'cerebras', or 'openrouter'.`
+  );
 }
 
 function normalizeMatchMode(value: string | undefined): QuoteMatchMode | undefined {
@@ -384,7 +420,9 @@ function printHelp(): void {
   process.stdout.write("stagehand-quote options:\n");
   process.stdout.write("  --default            Run default quote without prompts\n");
   process.stdout.write("  --query <text>       Run a natural-language quote query\n");
-  process.stdout.write("  --provider <id>      nano-gpt | synthetic.new (default: nano-gpt)\n");
+  process.stdout.write(
+    "  --provider <id>      nano-gpt | synthetic.new | cerebras | openrouter (default: nano-gpt)\n"
+  );
   process.stdout.write("  --mode <mode>        strict | permissive (default: strict)\n");
   process.stdout.write("  --strict             Shortcut for --mode strict\n");
   process.stdout.write("  --permissive         Shortcut for --mode permissive\n");
@@ -393,6 +431,8 @@ function printHelp(): void {
   process.stdout.write("Example:\n");
   process.stdout.write("  npm start -- --default --model moonshotai/kimi-k2-instruct-0711\n");
   process.stdout.write("  npm start -- --provider synthetic.new --model my-model\n");
+  process.stdout.write("  npm start -- --provider cerebras --model llama-3.3-70b\n");
+  process.stdout.write("  npm start -- --provider openrouter --model openai/gpt-4o-mini\n");
   process.stdout.write("  npm start --model minimax/minimax-m2.1\n");
 }
 
@@ -420,6 +460,46 @@ function formatPerfSummary(result: QuoteResult): string | undefined {
   const infMs = Number(perf.inferenceMs ?? 0);
 
   return `perf: tok/s ${tokPerSec} | ttft ${ttft} | in/out ${inOut} | inf ${Math.round(infMs)}ms | wall ${Math.round(wallMs)}ms`;
+}
+
+function buildRequestFingerprint(request: QuoteRequest): string {
+  const options = request.requestedOptions
+    ? Object.entries(request.requestedOptions)
+        .filter(([, value]) => Boolean(value))
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, value]) => `${key}:${value}`)
+        .join("|")
+    : "";
+
+  return [
+    request.productType,
+    request.matchMode,
+    request.productQuery ?? "",
+    request.quantity ?? "",
+    request.size ?? "",
+    request.paperStock ?? "",
+    request.colorSpec ?? "",
+    request.finish ?? "",
+    request.turnaround ?? "",
+    request.postalCode ?? "",
+    options
+  ]
+    .map((item) => String(item).trim().toLowerCase())
+    .join("||");
+}
+
+function buildFailureFingerprint(report: { results: QuoteResult[] }): string {
+  return report.results
+    .map((result) => {
+      const config = result.raw?.extractedFields?.selectedConfiguration;
+      return [
+        result.vendorId,
+        result.status,
+        (result.errorMessage ?? result.blockedReason ?? "").toLowerCase(),
+        String(config ?? "").toLowerCase()
+      ].join("::");
+    })
+    .join("||");
 }
 
 main().catch((error: unknown) => {

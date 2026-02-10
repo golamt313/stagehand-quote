@@ -347,7 +347,8 @@ async function parseNaturalLanguageQuoteWithLlm(
   const { apiKey, baseURL: baseUrl } = resolveStagehandProviderConfig(stagehandProvider);
 
   const configuredModel = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
-  const model = stripOpenAiPrefix(configuredModel);
+  const model =
+    stagehandProvider === "openrouter" ? configuredModel.trim() : stripOpenAiPrefix(configuredModel);
 
   const schema = {
     type: "object",

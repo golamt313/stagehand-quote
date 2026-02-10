@@ -9,7 +9,7 @@ export type ProductType =
 
 export type QuoteMatchMode = "strict" | "permissive";
 
-export type StagehandProvider = "nano-gpt" | "synthetic.new";
+export type StagehandProvider = "nano-gpt" | "synthetic.new" | "cerebras" | "openrouter";
 
 export type VendorOptionControl = "select" | "radio" | "checkbox" | "text" | "number" | "unknown";
 

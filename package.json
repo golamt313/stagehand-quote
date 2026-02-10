@@ -8,7 +8,8 @@
     "build": "tsc -p tsconfig.json",
     "prestart": "npm run build",
     "start": "node dist/index.js",
-    "dev": "node --enable-source-maps --loader ts-node/esm src/index.ts"
+    "dev": "node --enable-source-maps --loader ts-node/esm src/index.ts",
+    "sweep:products": "npm run build && node scripts/product-coverage-sweep.mjs"
   },
   "dependencies": {
     "@browserbasehq/stagehand": "3.0.8",
