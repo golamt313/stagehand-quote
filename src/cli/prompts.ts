@@ -2,7 +2,11 @@ import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { config } from "../config.js";
 import {
+  buildOpenAiCompatHeaders,
   hasStagehandProviderCredentials,
+  isJsonSchemaUnsupportedError,
+  normalizeModelForDirectApi,
+  resolveConfiguredStagehandModel,
   resolveConfiguredStagehandProvider,
   resolveStagehandProviderConfig
 } from "../llm/provider.js";
@@ -346,9 +350,8 @@ async function parseNaturalLanguageQuoteWithLlm(
 
   const { apiKey, baseURL: baseUrl } = resolveStagehandProviderConfig(stagehandProvider);
 
-  const configuredModel = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
-  const model =
-    stagehandProvider === "openrouter" ? configuredModel.trim() : stripOpenAiPrefix(configuredModel);
+  const configuredModel = resolveConfiguredStagehandModel(stagehandProvider);
+  const model = normalizeModelForDirectApi(stagehandProvider, configuredModel);
 
   const schema = {
     type: "object",
@@ -370,35 +373,58 @@ async function parseNaturalLanguageQuoteWithLlm(
     additionalProperties: false
   };
 
-  const response = await fetch(`${baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        {
-          role: "user",
-          content: [
-            "Normalize this print quote request into structured fields.",
-            "Extract product name/type, quantity, size, stock, color spec, finish, turnaround, and postal code when present.",
-            "If a field is not stated, return null.",
-            `User input: ${inputText}`
-          ].join("\n")
-        }
-      ],
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: "normalized_quote",
-          strict: true,
-          schema
-        }
+  const promptLines = [
+    "Normalize this print quote request into structured fields.",
+    "Extract product name/type, quantity, size, stock, color spec, finish, turnaround, and postal code when present.",
+    "If a field is not stated, return null.",
+    `User input: ${inputText}`
+  ];
+
+  const requestBody = {
+    model,
+    messages: [
+      {
+        role: "user",
+        content: promptLines.join("\n")
       }
-    })
+    ],
+    response_format: {
+      type: "json_schema",
+      json_schema: {
+        name: "normalized_quote",
+        strict: true,
+        schema
+      }
+    }
+  };
+
+  let response = await fetch(`${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: buildOpenAiCompatHeaders(apiKey),
+    body: JSON.stringify(requestBody)
   });
+
+  if (!response.ok) {
+    const body = await response.text();
+    if (isJsonSchemaUnsupportedError(response.status, body)) {
+      response = await fetch(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: buildOpenAiCompatHeaders(apiKey),
+        body: JSON.stringify({
+          model,
+          messages: [
+            {
+              role: "user",
+              content: [
+                ...promptLines,
+                "Return only a valid JSON object that exactly matches the requested fields. Do not include markdown fences or explanation."
+              ].join("\n")
+            }
+          ]
+        })
+      });
+    }
+  }
 
   if (!response.ok) {
     return undefined;
@@ -407,13 +433,19 @@ async function parseNaturalLanguageQuoteWithLlm(
   const payload = (await response.json()) as {
     choices?: Array<{
       message?: {
-        content?: string;
+        content?: string | Array<{ type?: string; text?: string }>;
       };
     }>;
   };
 
-  const text = payload.choices?.[0]?.message?.content;
-  if (!text) {
+  const messageContent = payload.choices?.[0]?.message?.content;
+  const text =
+    typeof messageContent === "string"
+      ? messageContent
+      : Array.isArray(messageContent)
+        ? messageContent.map((item) => item.text ?? "").join("\n")
+        : "";
+  if (!text.trim()) {
     return undefined;
   }
 
@@ -461,14 +493,6 @@ function extractJsonFromResponseText(value: string): string | undefined {
 
   const objectMatch = candidate.match(/\{[\s\S]*\}/);
   return objectMatch ? objectMatch[0] : undefined;
-}
-
-function stripOpenAiPrefix(modelName: string): string {
-  const trimmed = modelName.trim();
-  if (trimmed.startsWith("openai/")) {
-    return trimmed.slice("openai/".length);
-  }
-  return trimmed;
 }
 
 function parseNaturalLanguageQuoteWithRegex(inputText: string): Partial<NormalizedNaturalQuote> {

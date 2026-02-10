@@ -4,6 +4,9 @@ import { collectStrictClarificationRetryRequest } from "./cli/clarifications.js"
 import { config } from "./config.js";
 import { collectQuoteRequest, normalizeNaturalLanguageQuote } from "./cli/prompts.js";
 import {
+  defaultModelForStagehandProvider,
+  listSupportedStagehandProviders,
+  resolveConfiguredStagehandModel,
   parseStagehandProvider,
   resolveConfiguredStagehandProvider
 } from "./llm/provider.js";
@@ -142,8 +145,7 @@ function resolveEffectiveModels(): {
   stagehandJsonFallbackModel: string;
 } {
   const stagehandProvider = resolveConfiguredStagehandProvider();
-  const stagehandModel =
-    process.env.STAGEHAND_MODEL?.trim() || "openai/moonshotai/kimi-k2-instruct-0711";
+  const stagehandModel = resolveConfiguredStagehandModel(stagehandProvider);
   const stagehandJsonFallbackModel =
     process.env.STAGEHAND_JSON_FALLBACK_MODEL?.trim() || stagehandModel;
 
@@ -159,8 +161,9 @@ function parseProviderOrThrow(rawProvider: string, sourceFlag: string): Stagehan
   if (parsed) {
     return parsed;
   }
+  const supportedProviders = listSupportedStagehandProviders().map((provider) => `'${provider}'`).join(", ");
   throw new Error(
-    `Invalid ${sourceFlag} value: ${rawProvider}. Use 'nano-gpt', 'synthetic.new', 'cerebras', or 'openrouter'.`
+    `Invalid ${sourceFlag} value: ${rawProvider}. Use ${supportedProviders}.`
   );
 }
 
@@ -417,19 +420,24 @@ async function buildQueryQuoteRequest(query: string, matchMode: QuoteMatchMode):
 }
 
 function printHelp(): void {
+  const providerList = listSupportedStagehandProviders().join(" | ");
   process.stdout.write("stagehand-quote options:\n");
   process.stdout.write("  --default            Run default quote without prompts\n");
   process.stdout.write("  --query <text>       Run a natural-language quote query\n");
-  process.stdout.write(
-    "  --provider <id>      nano-gpt | synthetic.new | cerebras | openrouter (default: nano-gpt)\n"
-  );
+  process.stdout.write(`  --provider <id>      ${providerList} (default: nano-gpt)\n`);
   process.stdout.write("  --mode <mode>        strict | permissive (default: strict)\n");
   process.stdout.write("  --strict             Shortcut for --mode strict\n");
   process.stdout.write("  --permissive         Shortcut for --mode permissive\n");
   process.stdout.write("  --model <model-id>   Override STAGEHAND_MODEL for this run\n");
   process.stdout.write("  --help, -h           Show this help\n\n");
   process.stdout.write("Example:\n");
-  process.stdout.write("  npm start -- --default --model moonshotai/kimi-k2-instruct-0711\n");
+  process.stdout.write(
+    `  npm start -- --default --model ${defaultModelForStagehandProvider("nano-gpt")}\n`
+  );
+  process.stdout.write("  npm start -- --provider openai --model gpt-5-mini\n");
+  process.stdout.write("  npm start -- --provider anthropic --model claude-sonnet-4-5\n");
+  process.stdout.write("  npm start -- --provider google --model gemini-2.5-flash\n");
+  process.stdout.write("  npm start -- --provider xai --model grok-4-fast-reasoning\n");
   process.stdout.write("  npm start -- --provider synthetic.new --model my-model\n");
   process.stdout.write("  npm start -- --provider cerebras --model llama-3.3-70b\n");
   process.stdout.write("  npm start -- --provider openrouter --model openai/gpt-4o-mini\n");

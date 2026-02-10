@@ -3,6 +3,10 @@ import { stdin as processInput, stdout as processOutput } from "node:process";
 import { createInterface } from "node:readline/promises";
 import { inferBlockedReason, isAntiBotText } from "../antiBot.js";
 import {
+  buildOpenAiCompatHeaders,
+  isJsonSchemaUnsupportedError,
+  normalizeModelForDirectApi,
+  resolveConfiguredStagehandModel,
   resolveConfiguredStagehandProvider,
   resolveStagehandProviderConfig
 } from "../llm/provider.js";
@@ -4279,37 +4283,61 @@ async function callLlmJsonSchema<T>(args: {
 }): Promise<T> {
   const stagehandProvider = resolveConfiguredStagehandProvider();
   const { apiKey, baseURL: baseUrl } = resolveStagehandProviderConfig(stagehandProvider);
-  const configuredModel = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
-  const model =
-    stagehandProvider === "openrouter" ? configuredModel.trim() : stripOpenAiPrefix(configuredModel);
+  const configuredModel = resolveConfiguredStagehandModel(stagehandProvider);
+  const model = normalizeModelForDirectApi(stagehandProvider, configuredModel);
 
   const startedAtMs = Date.now();
-
-  const response = await fetch(`${baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        {
-          role: "user",
-          content: args.prompt
-        }
-      ],
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: "quote_extraction",
-          strict: true,
-          schema: args.schema
-        }
+  const requestBody = {
+    model,
+    messages: [
+      {
+        role: "user",
+        content: args.prompt
       }
-    })
+    ],
+    response_format: {
+      type: "json_schema",
+      json_schema: {
+        name: "quote_extraction",
+        strict: true,
+        schema: args.schema
+      }
+    }
+  };
+
+  let response = await fetch(`${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: buildOpenAiCompatHeaders(apiKey),
+    body: JSON.stringify(requestBody)
   });
-  const ttftMs = Date.now() - startedAtMs;
+  let ttftMs = Date.now() - startedAtMs;
+
+  if (!response.ok) {
+    const body = await response.text();
+    if (isJsonSchemaUnsupportedError(response.status, body)) {
+      response = await fetch(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: buildOpenAiCompatHeaders(apiKey),
+        body: JSON.stringify({
+          model,
+          messages: [
+            {
+              role: "user",
+              content: [
+                args.prompt,
+                "Return only a valid JSON object. Do not include markdown fences, prose, or any extra keys."
+              ].join("\n")
+            }
+          ]
+        })
+      });
+      ttftMs = Date.now() - startedAtMs;
+    } else {
+      throw new Error(
+        `${stagehandProvider} schema request failed (${response.status}): ${body.slice(0, 400)}`
+      );
+    }
+  }
 
   if (!response.ok) {
     const body = await response.text();
@@ -4418,14 +4446,6 @@ function parseDirectApiUsage(usage: Record<string, unknown> | undefined): Direct
 
 function numberFromUnknown(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
-}
-
-function stripOpenAiPrefix(model: string): string {
-  const trimmed = model.trim();
-  if (!trimmed.startsWith("openai/")) {
-    return trimmed;
-  }
-  return trimmed.slice("openai/".length);
 }
 
 function normalizeExtractedText(value: string | null | undefined): string | undefined {

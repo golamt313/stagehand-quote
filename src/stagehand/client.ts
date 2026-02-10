@@ -1,5 +1,7 @@
 import { asErrorMessage } from "../utils.js";
 import {
+  normalizeModelForStagehandTransport,
+  resolveConfiguredStagehandModel,
   resolveConfiguredStagehandProvider,
   resolveStagehandProviderConfig
 } from "../llm/provider.js";
@@ -71,11 +73,14 @@ export async function createStagehandSession(): Promise<StagehandSession> {
     throw new Error(`Could not load Stagehand package: ${asErrorMessage(error)}`);
   }
 
-  const requestedModelName = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
+  const requestedModelName = resolveConfiguredStagehandModel(stagehandProvider);
   const fallbackRequestedModelName =
     process.env.STAGEHAND_JSON_FALLBACK_MODEL ?? requestedModelName;
-  const modelName = normalizeModelNameForOpenAICompatible(requestedModelName);
-  const fallbackModelName = normalizeModelNameForOpenAICompatible(fallbackRequestedModelName);
+  const modelName = normalizeModelForStagehandTransport(stagehandProvider, requestedModelName);
+  const fallbackModelName = normalizeModelForStagehandTransport(
+    stagehandProvider,
+    fallbackRequestedModelName
+  );
   const verbose = normalizeVerboseLevel(process.env.STAGEHAND_VERBOSE);
   const internalLogsEnabled = Number(process.env.STAGEHAND_INTERNAL_LOGS ?? 0) > 0;
   const stagehandLogger = internalLogsEnabled
@@ -87,14 +92,18 @@ export async function createStagehandSession(): Promise<StagehandSession> {
       }
     : () => undefined;
 
+  const modelConfig: StagehandModelConfiguration = {
+    provider: "openai",
+    modelName,
+    baseURL
+  };
+  if (apiKey) {
+    modelConfig.apiKey = apiKey;
+  }
+
   const stagehand = new Stagehand({
     env: "LOCAL",
-    model: {
-      provider: "openai",
-      modelName,
-      apiKey,
-      baseURL
-    },
+    model: modelConfig,
     verbose,
     disablePino: true,
     logger: stagehandLogger,
@@ -107,13 +116,15 @@ export async function createStagehandSession(): Promise<StagehandSession> {
 
   const jsonFallbackModel =
     fallbackModelName !== modelName
-      ? {
+      ? ({
           provider: "openai",
           modelName: fallbackModelName,
-          apiKey,
           baseURL
-        }
+        } as StagehandModelConfiguration)
       : undefined;
+  if (jsonFallbackModel && apiKey) {
+    jsonFallbackModel.apiKey = apiKey;
+  }
   let loggedJsonFallback = false;
 
   const runWithJsonFallback = async <T>(
@@ -208,45 +219,6 @@ function normalizeStagehandMetrics(value: unknown): StagehandMetricsSnapshot {
 
 function toNumber(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-function normalizeModelNameForOpenAICompatible(modelName: string): string {
-  const trimmed = modelName.trim();
-  if (!trimmed) {
-    return "openai/moonshotai/kimi-k2-instruct-0711";
-  }
-
-  if (trimmed.startsWith("openai/")) {
-    return trimmed;
-  }
-
-  if (isAiSdkProviderPrefixed(trimmed)) {
-    return trimmed;
-  }
-
-  return `openai/${trimmed}`;
-}
-
-function isAiSdkProviderPrefixed(modelName: string): boolean {
-  const provider = modelName.split("/")[0]?.toLowerCase();
-  if (!provider) {
-    return false;
-  }
-
-  return new Set([
-    "openai",
-    "anthropic",
-    "cerebras",
-    "google",
-    "mistral",
-    "groq",
-    "openrouter",
-    "together",
-    "deepseek",
-    "xai",
-    "fireworks",
-    "azure"
-  ]).has(provider);
 }
 
 function normalizeVerboseLevel(value: string | undefined): 0 | 1 | 2 {

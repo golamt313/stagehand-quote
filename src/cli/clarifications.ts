@@ -1,7 +1,11 @@
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import {
+  buildOpenAiCompatHeaders,
   hasStagehandProviderCredentials,
+  isJsonSchemaUnsupportedError,
+  normalizeModelForDirectApi,
+  resolveConfiguredStagehandModel,
   resolveConfiguredStagehandProvider,
   resolveStagehandProviderConfig
 } from "../llm/provider.js";
@@ -163,9 +167,8 @@ async function buildAiClarificationPlan(
   }
 
   const { apiKey, baseURL } = resolveStagehandProviderConfig(stagehandProvider);
-  const configuredModel = process.env.STAGEHAND_MODEL ?? "openai/moonshotai/kimi-k2-instruct-0711";
-  const model =
-    stagehandProvider === "openrouter" ? configuredModel.trim() : stripOpenAiPrefix(configuredModel);
+  const configuredModel = resolveConfiguredStagehandModel(stagehandProvider);
+  const model = normalizeModelForDirectApi(stagehandProvider, configuredModel);
 
   const schema = {
     type: "object",
@@ -198,45 +201,72 @@ async function buildAiClarificationPlan(
     additionalProperties: false
   };
 
-  const response = await fetch(`${baseURL}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        {
-          role: "user",
-          content: [
-            "You are helping recover a failed strict print quote run.",
-            "Generate at most 3 clarification questions for the user.",
-            "Only ask questions that resolve ambiguity or conflicting intent, not generic confirmation.",
-            "Prefer multiple-choice questions with concrete wording.",
-            "If mismatch includes one-side UV vs both-sides UV, ask that explicitly.",
-            "If mismatch includes shipping intent ambiguity, ask about economy vs speed preference.",
-            "If the run shows invalid turnaround/coating or no numeric price, ask clarifications that help avoid unsupported selections.",
-            "If a field is already explicit and unambiguous, do not ask about it.",
-            "Return JSON only using the schema.",
-            "",
-            `Current request: ${formatRequestSummary(request)}`,
-            "",
-            "Failure details:",
-            clarificationFailures.map((result, idx) => formatStrictFailureContext(result, idx + 1)).join("\n\n")
-          ].join("\n")
-        }
-      ],
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: "strict_clarification_questions",
-          strict: true,
-          schema
-        }
+  const promptLines = [
+    "You are helping recover a failed strict print quote run.",
+    "Generate at most 3 clarification questions for the user.",
+    "Only ask questions that resolve ambiguity or conflicting intent, not generic confirmation.",
+    "Prefer multiple-choice questions with concrete wording.",
+    "If mismatch includes one-side UV vs both-sides UV, ask that explicitly.",
+    "If mismatch includes shipping intent ambiguity, ask about economy vs speed preference.",
+    "If the run shows invalid turnaround/coating or no numeric price, ask clarifications that help avoid unsupported selections.",
+    "If a field is already explicit and unambiguous, do not ask about it.",
+    "Return JSON only using the schema.",
+    "",
+    `Current request: ${formatRequestSummary(request)}`,
+    "",
+    "Failure details:",
+    clarificationFailures.map((result, idx) => formatStrictFailureContext(result, idx + 1)).join("\n\n")
+  ];
+
+  const requestBody = {
+    model,
+    messages: [
+      {
+        role: "user",
+        content: promptLines.join("\n")
       }
-    })
+    ],
+    response_format: {
+      type: "json_schema",
+      json_schema: {
+        name: "strict_clarification_questions",
+        strict: true,
+        schema
+      }
+    }
+  };
+
+  let response = await fetch(`${baseURL}/chat/completions`, {
+    method: "POST",
+    headers: buildOpenAiCompatHeaders(apiKey),
+    body: JSON.stringify(requestBody)
   });
+
+  if (!response.ok) {
+    const body = await response.text();
+    if (isJsonSchemaUnsupportedError(response.status, body)) {
+      response = await fetch(`${baseURL}/chat/completions`, {
+        method: "POST",
+        headers: buildOpenAiCompatHeaders(apiKey),
+        body: JSON.stringify({
+          model,
+          messages: [
+            {
+              role: "user",
+              content: [
+                ...promptLines,
+                "Return only a valid JSON object. Do not include markdown fences, explanation, or extra keys."
+              ].join("\n")
+            }
+          ]
+        })
+      });
+    } else {
+      throw new Error(
+        `${stagehandProvider} strict-clarification request failed (${response.status}): ${body.slice(0, 400)}`
+      );
+    }
+  }
 
   if (!response.ok) {
     const body = await response.text();
@@ -796,14 +826,6 @@ function truncate(value: string, maxLength: number): string {
     return value;
   }
   return `${value.slice(0, Math.max(0, maxLength - 3))}...`;
-}
-
-function stripOpenAiPrefix(modelName: string): string {
-  const trimmed = modelName.trim();
-  if (trimmed.startsWith("openai/")) {
-    return trimmed.slice("openai/".length);
-  }
-  return trimmed;
 }
 
 function extractJsonFromResponseText(value: string): string | undefined {

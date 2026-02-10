@@ -1,152 +1,226 @@
 # stagehand-quote
 
-Local-first AI quote automation scaffold using Stagehand and TypeScript.
+`stagehand-quote` is a local-first TypeScript CLI for collecting print quotes from live vendor configurators using Stagehand + LLM reasoning.
 
-## What this includes
+It is designed for real quote operations where product options are messy, labels change, and strict matching matters.
 
-- Interactive CLI prompts for quote input, including natural-language normalization
-- Canonical request/response contracts for vendor-neutral orchestration
-- AllProColor adapter with AI-routed product resolution, AI-driven option application, and strict product-context validation
-- Anti-bot default policy: mark vendor as blocked and continue
-- Local artifacts for every run (`request.json`, per-vendor `raw.json`, `result.json`, and `report.json`)
+## What this is
 
-## Quick start
+This project gives you a reproducible quote workflow that can run in guided mode or from natural language.
 
-1. Install dependencies:
+- It turns a quote intent (for example, quantity, size, stock, color, turnaround) into a structured request.
+- It routes to the correct product configurator page and applies options.
+- It extracts pricing and configuration details into structured JSON.
+- It supports strict and permissive matching modes.
+- It saves full run artifacts locally so every run is inspectable.
+
+Current default vendor flow is `allprocolor`.
+
+## Why it is useful
+
+- Works from the terminal with local artifacts, not a black-box hosted dashboard.
+- Handles ambiguity with interactive clarifications (including strict reruns when needed).
+- Supports Stagehand first-class providers plus custom OpenAI-compatible routers (`openai`, `anthropic`/Claude, `google`/Gemini, `xai`/Grok, `deepseek`, `groq`, `mistral`, `togetherai`, `perplexity`, `cerebras`, `azure`, `ollama`, `openrouter`, `nano-gpt`, `synthetic.new`).
+- Produces machine-readable outputs for QA, audits, and regression tracking.
+
+## How to run
+
+### 1) Prerequisites
+
+- Node.js 20+
+- npm
+- API key for at least one supported provider
+
+### 2) Install dependencies
 
 ```bash
 npm install
 ```
 
-2. Set environment variables (copy `.env.example` to `.env` and fill in provider credentials).
+### 3) Configure environment
 
-The app now auto-loads `.env` at startup.
+Create a local `.env` from `.env.example` and fill in credentials.
 
-If you prefer shell-only env vars in PowerShell, use:
+macOS/Linux:
 
-```powershell
-$env:NANO_GPT_API_KEY="your-key-here"
-npm start
+```bash
+cp .env.example .env
 ```
 
-Optional AllProColor credentials can be set if you want automatic login recovery:
+PowerShell:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Core provider settings:
+
+- `STAGEHAND_PROVIDER=nano-gpt|synthetic.new|openrouter|openai|anthropic|google|xai|deepseek|groq|mistral|togetherai|perplexity|cerebras|azure|ollama`
+- `STAGEHAND_MODEL=...`
+- `STAGEHAND_JSON_FALLBACK_MODEL=...` (optional, used if act/extract returns invalid JSON)
+
+Aliases also work for convenience: `claude` -> `anthropic`, `gemini` -> `google`, `grok` -> `xai`.
+Model IDs can be passed in `provider/model` form; the CLI normalizes them per provider endpoint where needed.
+
+Provider credentials:
+
+- `nano-gpt`: `NANO_GPT_API_KEY` (`NANO_GPT_BASE_URL` optional override)
+- `synthetic.new`: `SYNTHETIC_NEW_API_KEY` + `SYNTHETIC_NEW_BASE_URL`
+- `openrouter`: `OPENROUTER_API_KEY` (`OPENROUTER_BASE_URL` optional override)
+- `openai`: `OPENAI_API_KEY` (`OPENAI_BASE_URL` optional override)
+- `anthropic` (Claude): `ANTHROPIC_API_KEY` (`ANTHROPIC_BASE_URL` optional override)
+- `google` (Gemini): `GOOGLE_GENERATIVE_AI_API_KEY` or `GEMINI_API_KEY` (`GOOGLE_BASE_URL` optional override)
+- `xai` (Grok): `XAI_API_KEY` (`XAI_BASE_URL` optional override)
+- `deepseek`: `DEEPSEEK_API_KEY` (`DEEPSEEK_BASE_URL` optional override)
+- `groq`: `GROQ_API_KEY` (`GROQ_BASE_URL` optional override)
+- `mistral`: `MISTRAL_API_KEY` (`MISTRAL_BASE_URL` optional override)
+- `togetherai`: `TOGETHER_AI_API_KEY` (`TOGETHER_AI_BASE_URL` optional override)
+- `perplexity`: `PERPLEXITY_API_KEY` (`PERPLEXITY_BASE_URL` optional override)
+- `cerebras`: `CEREBRAS_API_KEY` (`CEREBRAS_BASE_URL` optional override)
+- `azure`: `AZURE_API_KEY` (or `AZURE_OPENAI_API_KEY`) + `AZURE_BASE_URL`
+- `ollama`: no key required (`OLLAMA_BASE_URL` optional override)
+
+Optional AllProColor login recovery:
 
 - `ALLPROCOLOR_EMAIL`
 - `ALLPROCOLOR_PASSWORD`
-- `ALLPROCOLOR_AI_MODAL_DISMISS=0` (default; set to `1` to let AI try closing unknown modals)
+- `ALLPROCOLOR_AI_MODAL_DISMISS=0|1`
 
-If these are not set, the bot continues without login and routes back to product pages.
+### 4) Start the CLI
 
-Default LLM settings are preconfigured for nano-gpt (and can switch providers):
-
-- `STAGEHAND_PROVIDER=nano-gpt`
-- `NANO_GPT_API_KEY=...`
-- `NANO_GPT_BASE_URL=https://nano-gpt.com/api/v1`
-- `SYNTHETIC_NEW_API_KEY=...` (used when `STAGEHAND_PROVIDER=synthetic.new`)
-- `SYNTHETIC_NEW_BASE_URL=...` (used when `STAGEHAND_PROVIDER=synthetic.new`)
-- `CEREBRAS_API_KEY=...` (used when `STAGEHAND_PROVIDER=cerebras`)
-- `CEREBRAS_BASE_URL=https://api.cerebras.ai/v1` (optional override when `STAGEHAND_PROVIDER=cerebras`)
-- `OPENROUTER_API_KEY=...` (used when `STAGEHAND_PROVIDER=openrouter`)
-- `OPENROUTER_BASE_URL=https://openrouter.ai/api/v1` (optional override when `STAGEHAND_PROVIDER=openrouter`)
-- `STAGEHAND_MODEL=openai/moonshotai/kimi-k2-instruct-0711`
-- `STAGEHAND_JSON_FALLBACK_MODEL=openai/moonshotai/kimi-k2-instruct-0711` (optional compatibility fallback for Stagehand act/extract)
-
-Terminal logging behavior:
-
-- Progress is shown as concise step lines with percent indicators.
-- Verbose Stagehand JSON logs are hidden by default.
-- Set `STAGEHAND_INTERNAL_LOGS=1` only if you want internal Stagehand logs for debugging.
-- Configure heartbeat interval for in-progress lines with `QUOTE_PROGRESS_HEARTBEAT_MS` (default `4000`).
-- Configure match policy with `QUOTE_MATCH_MODE` (`strict` by default, optional `permissive`).
-
-Model IDs can be passed as plain IDs (for example `moonshotai/kimi-k2-instruct-0711` or `claude-haiku-4-5-20251001`) or with provider prefixes (for example `openai/...`, `anthropic/...`).
-
-- For Stagehand transport compatibility, model IDs without a recognized provider prefix are normalized to `openai/<model-id>`.
-
-Note: structured extraction/analysis uses strict JSON schema responses. If Stagehand `act`/`extract` receives invalid JSON from a model, we automatically retry with `STAGEHAND_JSON_FALLBACK_MODEL`.
-
-3. Build and run:
+Interactive guided mode:
 
 ```bash
-npm run build
 npm start
 ```
 
-Run a non-interactive default quote (1000 business cards, 3.5 x 2, 16pt C2S, both sides, allprocolor only):
+`npm start` runs build first (`prestart`), then executes the CLI.
+
+### 5) Common run examples
+
+Default non-interactive quote:
 
 ```bash
 npm start -- --default
 ```
 
-Run a natural-language quote request (auto-resolves product URL from product name/query):
+Natural-language quote:
 
 ```bash
 npm start -- --query "2500 door hanger 4.25 x 11 14pt gloss 4/4"
 ```
 
-Run in permissive mode (accept closest available options when exact option is unavailable):
+Permissive mode (accept closest available options):
 
 ```bash
 npm start -- --query "brochure 1000 tri-fold 8.5x11" --mode permissive
 ```
 
-In interactive terminals, strict-mode ambiguities can trigger AI-generated clarification questions and up to three automatic strict reruns after you answer them.
-
-Override model per run by passing a model ID:
+Override provider and model per run:
 
 ```bash
-npm start -- --default --model moonshotai/kimi-k2-instruct-0711
-```
-
-Override provider per run:
-
-```bash
-npm start -- --provider synthetic.new --model my-model-id
+npm start -- --provider openai --model gpt-5-mini --default
 ```
 
 ```bash
-npm start -- --provider cerebras --model llama-3.3-70b
+npm start -- --provider anthropic --model claude-sonnet-4-5 --query "1000 business cards 3.5x2"
 ```
 
 ```bash
-npm start -- --provider openrouter --model openai/gpt-4o-mini
+npm start -- --provider google --model gemini-2.5-flash --query "2500 postcards 4x6"
 ```
-
-Equivalent order that also works:
 
 ```bash
-npm start -- --model moonshotai/kimi-k2-instruct-0711 --default
+npm start -- --provider xai --model grok-4-fast-reasoning --query "door hanger 4.25x11"
 ```
-
-You can also use npm shorthand without the extra `--` separator:
 
 ```bash
-npm start --model minimax/minimax-m2.1
+npm start -- --provider ollama --model llama3.2 --query "1000 flyers 8.5x11"
 ```
-
-Note: some npm versions print a warning for this shorthand. The most stable form is still:
 
 ```bash
-npm start -- --model minimax/minimax-m2.1
+npm start -- --provider cerebras --model llama-3.3-70b --default
 ```
-
-If you mix shorthand and script args (for example `npm start --model moonshotai/kimi-k2-instruct-0711 -- --default`), npm may not forward `--default` as a raw CLI arg. The app now also honors npm config flags like `npm_config_default=true` so default mode still applies.
-
-You can also pass full provider-form model IDs:
 
 ```bash
-npm start -- --default --model openai/moonshotai/kimi-k2-instruct-0711
+npm start -- --provider openrouter --model openai/gpt-4o-mini --query "1000 postcards 4x6"
 ```
 
-Note: model IDs without a recognized provider prefix are normalized to `openai/<model-id>` for Stagehand transport compatibility.
+Show CLI help:
 
-Run product coverage sweeps (18 unique natural-language queries across popular print products):
+```bash
+npm start -- --help
+```
+
+If your npm version prints `Unknown cli config "--query"` warnings, run the built file directly instead:
+
+```bash
+npm run build
+node dist/index.js --query "1000 business cards 3.5 x 2 16pt both sides economy shipping"
+```
+
+## Sample terminal run
+
+This is a real strict-mode run where the first pass detected ambiguity, asked clarifications, reran, and returned a valid quote.
+
+```text
+PS C:\dev\ai\stagehand-quote> npm start -- --query "Client is requesting 1000 business cards..."
+[ ]   0% allprocolor attempt 1/2 - Starting attempt 1/2
+[~]  55% allprocolor attempt 1/2 - Configuring options and waiting for pricing
+[x] 100% allprocolor attempt 1/2 - Quote failed
+
+Configuration ambiguity detected.
+Clarification 1/2: coating preference
+Clarification 2/2: shipping/turnaround preference
+
+Applying 2 clarification answers and rerunning strict mode (1/3)...
+[ ]   0% allprocolor attempt 1/2 - Starting attempt 1/2
+[~]  60% allprocolor attempt 1/2 - Applying next configurator action (1/6)
+[x] 100% allprocolor attempt 1/2 - Quote succeeded
+
+Quote run complete
+Run ID: run-20260210-013731399
+Artifacts: C:\dev\ai\stagehand-quote\artifacts\run-20260210-013731399
+
+allprocolor | SUCCESS | price: USD 46.95 | turnaround: Economy February 11-16 | confidence: 0.85
+```
+
+## CLI options
+
+- `--default` run the built-in default quote request
+- `--query <text>` parse and run a natural-language quote request
+- `--provider <id>` `nano-gpt | synthetic.new | openrouter | openai | anthropic | google | xai | deepseek | groq | mistral | togetherai | perplexity | cerebras | azure | ollama`
+- `--model <model-id>` override model for this run
+- `--mode <mode>` `strict | permissive`
+- `--strict` shorthand for strict mode
+- `--permissive` shorthand for permissive mode
+
+## Match behavior
+
+- `strict` (default): requires exact requested configuration; can trigger clarification prompts and up to three strict reruns.
+- `permissive`: allows closest available substitutions.
+
+You can also set a default via `QUOTE_MATCH_MODE=strict|permissive`.
+
+## Run artifacts
+
+Each run writes to `artifacts/<run-id>/`, including:
+
+- `request.json`
+- `report.json`
+- `allprocolor/raw.json`
+- `allprocolor/result.json`
+- `allprocolor/attempt-<n>.png` (when available)
+
+## Coverage sweep
+
+Run a reusable product coverage suite (18 natural-language queries):
 
 ```bash
 npm run sweep:products
 ```
 
-Useful sweep overrides:
+Useful overrides:
 
 ```bash
 COVERAGE_PROVIDER=nano-gpt COVERAGE_MODEL=openai/gpt-oss-120b COVERAGE_MODE=strict COVERAGE_DELAY_MS=5000 npm run sweep:products
@@ -156,39 +230,10 @@ COVERAGE_PROVIDER=nano-gpt COVERAGE_MODEL=openai/gpt-oss-120b COVERAGE_MODE=stri
 COVERAGE_LIMIT=6 npm run sweep:products
 ```
 
-Interactive guided mode (`npm start`) supports these product prompt flows on AllProColor:
-
-- Business Cards
-- Postcards
-- Brochures
-- Flyers
-- Door Hanger
-- Calendar
-
-In guided mode, the CLI now discovers live configurator controls from selected vendors first, builds a union option schema, and then prompts you using those discovered options (instead of static hardcoded product option lists).
-
-## Run output
-
-Each run writes artifacts to:
-
-`artifacts/<run-id>/`
-
-Including:
-
-- `request.json`
-- `report.json`
-- `allprocolor/raw.json`
-- `allprocolor/result.json`
-- `allprocolor/attempt-<n>.png` (when available)
+Sweep output is written under `artifacts/model-sweeps/`.
 
 ## Notes
 
-- Natural-language product requests are normalized, then routed by AI to the best AllProColor product URL from discovered menu/search candidates.
-- Routing uses AI verification and hard-fails when no candidate can be confidently matched after two AI attempts.
-- Category/listing URLs are automatically drilled down to a direct child product configurator when possible.
-- After routing, configurator option selection is AI-driven (analyze -> act -> verify loops) with strict product-context checks.
-- Interactive option prompting uses union-mode normalization across discovered vendor option controls.
-- Match mode is user-selectable per run: `strict` fails on option mismatches, while `permissive` allows closest available substitutions.
-- Quote extraction still uses deterministic DOM reads first, with AI parsing fallback when needed.
-- If anti-bot or challenge pages appear, this v1 policy marks the vendor as `blocked`.
-- Sinalite remains available in code but is not the default flow while login handling is deferred.
+- If anti-bot pages or challenge flows appear, vendor status is marked `blocked`.
+- Verbose internal Stagehand logs are off by default (`STAGEHAND_INTERNAL_LOGS=1` to enable).
+- Progress heartbeat can be tuned with `QUOTE_PROGRESS_HEARTBEAT_MS`.
